@@ -3584,7 +3584,15 @@ export default function App() {
                     </span>
                   </h4>
                   <div id="users-list" className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                    {renderCardList('users', usersList)}
+                    {renderCardList(
+                      'users',
+                      [...usersList].sort((a, b) =>
+                        (a.name || '').trim().localeCompare((b.name || '').trim(), 'ms', {
+                          numeric: true,
+                          sensitivity: 'base',
+                        })
+                      )
+                    )}
                   </div>
                 </div>
               </div>
