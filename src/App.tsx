@@ -9,10 +9,11 @@ import {
   collection,
   deleteDoc,
   doc,
-  onSnapshot,
+  getDocs,
   query,
   setDoc,
   where,
+  writeBatch,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from './firebase';
 import { AuthPopupModal } from './components/AuthPopupModal';
@@ -63,7 +64,36 @@ declare global {
 }
 
 const STORAGE_KEY = 'sistem_jadual_data_premium';
+const SYNC_META_KEY = 'sistem_jadual_sync_meta_v1';
+const THEME_STORAGE_KEY = 'sistem_jadual_theme_v1';
+const USERS_SYNC_TTL_MS = 10 * 60 * 1000;
+const SCHOOL_SYNC_TTL_MS = 15 * 60 * 1000;
 const RECORDS_COLLECTION = 'records';
+
+interface SyncMeta {
+  usersAt?: number;
+  schools?: Record<string, number>;
+}
+
+function readSyncMeta(): SyncMeta {
+  try {
+    const raw = localStorage.getItem(SYNC_META_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeSyncMeta(updater: (prev: SyncMeta) => SyncMeta) {
+  try {
+    const next = updater(readSyncMeta());
+    localStorage.setItem(SYNC_META_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 const TAB_TITLES: Record<number, { t: string; d: string }> = {
   1: { t: 'Daftar Sekolah Baru', d: 'Daftarkan kod serta nama sekolah baru di dalam sistem.' },
@@ -108,6 +138,135 @@ function sanitizeRecord(item: DataRecord): DataRecord {
   return clean;
 }
 
+function parseCombinedClassIds(raw?: string): string[] {
+  if (!raw) return [];
+  return Array.from(
+    new Set(
+      raw
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+    )
+  );
+}
+
+function getSubjectPeriodForClass(subject: DataRecord, cls: DataRecord): number {
+  const val = parseFloat(
+    cls.level === 'Tahap 1'
+      ? subject.role || '0'
+      : cls.level === 'Tahap 3'
+      ? subject.subject_id || '0'
+      : subject.subject || '0'
+  );
+  return Number.isFinite(val) ? val : 0;
+}
+
+interface TeacherSubjectBlock {
+  classes: DataRecord[];
+  periods: number;
+  isCombined: boolean;
+  shortLabel: string;
+  fullLabel: string;
+}
+
+function computeTeacherSubjectBlocks(
+  teacherAssignmentsForSubject: DataRecord[],
+  classesList: DataRecord[],
+  subject: DataRecord
+): TeacherSubjectBlock[] {
+  const classById = new Map(classesList.map((c) => [c.id, c]));
+  const assignByClassId = new Map<string, DataRecord>();
+
+  teacherAssignmentsForSubject.forEach((a) => {
+    if (a.class_id && classById.has(a.class_id)) {
+      assignByClassId.set(a.class_id, a);
+    }
+  });
+
+  const activeClassIds = Array.from(assignByClassId.keys());
+  if (activeClassIds.length === 0) return [];
+
+  const adjacency = new Map<string, Set<string>>();
+  activeClassIds.forEach((cid) => adjacency.set(cid, new Set()));
+
+  activeClassIds.forEach((cid) => {
+    const a = assignByClassId.get(cid);
+    const partners = parseCombinedClassIds(a?.name);
+    partners.forEach((pid) => {
+      if (pid !== cid && assignByClassId.has(pid)) {
+        adjacency.get(cid)?.add(pid);
+        adjacency.get(pid)?.add(cid);
+      }
+    });
+  });
+
+  const visited = new Set<string>();
+  const blocks: TeacherSubjectBlock[] = [];
+
+  activeClassIds.forEach((startCid) => {
+    if (visited.has(startCid)) return;
+    const queue = [startCid];
+    const componentIds: string[] = [];
+    visited.add(startCid);
+
+    while (queue.length > 0) {
+      const curr = queue.shift()!;
+      componentIds.push(curr);
+      adjacency.get(curr)?.forEach((neighbor) => {
+        if (!visited.has(neighbor)) {
+          visited.add(neighbor);
+          queue.push(neighbor);
+        }
+      });
+    }
+
+    const blockClasses = componentIds
+      .map((cid) => classById.get(cid))
+      .filter((c): c is DataRecord => Boolean(c))
+      .sort((a, b) => (a.name || '').localeCompare(b.name || '', 'ms', { numeric: true }));
+
+    if (blockClasses.length === 0) return;
+
+    const periods = blockClasses.reduce(
+      (maxP, cls) => Math.max(maxP, getSubjectPeriodForClass(subject, cls)),
+      0
+    );
+    const isCombined = blockClasses.length > 1;
+    const shortLabel = blockClasses
+      .map((c) => String(c.subject || c.name || '').toUpperCase())
+      .join('*');
+    const fullLabel = isCombined
+      ? `${blockClasses.map((c) => String(c.name || '').toUpperCase()).join(' * ')} (Gabung)`
+      : String(blockClasses[0].name || '').toUpperCase();
+
+    blocks.push({ classes: blockClasses, periods, isCombined, shortLabel, fullLabel });
+  });
+
+  blocks.sort((a, b) =>
+    (a.classes[0]?.name || '').localeCompare(b.classes[0]?.name || '', 'ms', { numeric: true })
+  );
+
+  return blocks;
+}
+
+function computeTeacherTotalPeriods(
+  teacherId: string,
+  assignmentsList: DataRecord[],
+  classesList: DataRecord[],
+  subjectsList: DataRecord[]
+): number {
+  const teacherAssigns = assignmentsList.filter(
+    (a) => a.teacher_id === teacherId || a.role === teacherId || a.subject === teacherId
+  );
+
+  return subjectsList.reduce((total, subject) => {
+    const forSubject = teacherAssigns.filter((a) => a.subject_id === subject.id);
+    if (forSubject.length === 0) return total;
+    const blocks = computeTeacherSubjectBlocks(forSubject, classesList, subject);
+    return total + blocks.reduce((s, b) => s + b.periods, 0);
+  }, 0);
+}
+
 export default function App() {
   const [allData, setAllData] = useState<DataRecord[]>([]);
   const [currentUser, setCurrentUser] = useState<DataRecord | null>(null);
@@ -117,6 +276,29 @@ export default function App() {
   const [headerDesc, setHeaderDesc] = useState<string>(
     'Sila daftarkan maklumat sekolah atau log masuk ke sekolah sedia ada.'
   );
+  const [isSidebarHidden, setIsSidebarHidden] = useState(false);
+  const [isDarkMode, setIsDarkMode] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(THEME_STORAGE_KEY);
+      if (saved === 'dark') return true;
+      if (saved === 'light') return false;
+      return (
+        typeof window !== 'undefined' &&
+        window.matchMedia?.('(prefers-color-scheme: dark)').matches
+      );
+    } catch {
+      return false;
+    }
+  });
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', isDarkMode);
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, isDarkMode ? 'dark' : 'light');
+    } catch {
+      // Ignore storage errors
+    }
+  }, [isDarkMode]);
 
   const initialRouteResolvedRef = useRef(false);
   const migratedLocalRef = useRef(false);
@@ -155,6 +337,7 @@ export default function App() {
   const [newClassName, setNewClassName] = useState('');
   const [newClassShortname, setNewClassShortname] = useState('');
   const [newClassTeacher, setNewClassTeacher] = useState('');
+  const [newClassAssistantTeacher, setNewClassAssistantTeacher] = useState('');
   const [savingClass, setSavingClass] = useState(false);
 
   // Section 5: Subject Form State
@@ -179,6 +362,21 @@ export default function App() {
   const [expandedThirdTeacherCells, setExpandedThirdTeacherCells] = useState<
     Record<string, boolean>
   >({});
+  const [combineModal, setCombineModal] = useState<{
+    isOpen: boolean;
+    classId: string;
+    subjectId: string;
+    selectedPartnerIds: string[];
+    copyTeachersToEmptyPartners: boolean;
+    isSaving: boolean;
+  }>({
+    isOpen: false,
+    classId: '',
+    subjectId: '',
+    selectedPartnerIds: [],
+    copyTeachersToEmptyPartners: true,
+    isSaving: false,
+  });
 
   // Section 9: PDF Export Spinner & A4 Landscape Auto-Fit State
   const [isGeneratingPdf, setIsGeneratingPdf] = useState(false);
@@ -203,6 +401,10 @@ export default function App() {
   // Toast State
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
+  // Cloud Sync State (scoped on-demand fetching to protect Firestore daily read quota)
+  const [isSyncingCloud, setIsSyncingCloud] = useState<boolean>(false);
+  const [loadedSchoolIds, setLoadedSchoolIds] = useState<Record<string, boolean>>({});
+
   const switchTab = (tabNumber: number) => {
     setCurrentTab(tabNumber);
     if (TAB_TITLES[tabNumber]) {
@@ -211,7 +413,192 @@ export default function App() {
     }
   };
 
-  // Real-time cloud sync via Firestore onSnapshot + LocalStorage cache/migration
+  const fetchSchoolUsers = async (
+    forceRefresh = false,
+    localFallback: DataRecord[] = []
+  ): Promise<boolean> => {
+    const meta = readSyncMeta();
+    const hasFreshCache =
+      !forceRefresh &&
+      typeof meta.usersAt === 'number' &&
+      Date.now() - meta.usersAt < USERS_SYNC_TTL_MS &&
+      localFallback.some((d) => d.type === 'user');
+
+    if (hasFreshCache) {
+      if (!initialRouteResolvedRef.current) {
+        initialRouteResolvedRef.current = true;
+        const users = localFallback.filter((d) => d.type === 'user');
+        switchTab(users.length === 0 ? 1 : 2);
+        setAuthPopupMode(users.length === 0 ? 'signup' : 'login');
+      }
+      return true;
+    }
+
+    setIsSyncingCloud(true);
+    try {
+      const usersQuery = query(
+        collection(db, RECORDS_COLLECTION),
+        where('type', '==', 'user')
+      );
+      const snapshot = await getDocs(usersQuery);
+      const cloudUsers: DataRecord[] = [];
+      snapshot.forEach((docSnap) => {
+        cloudUsers.push(docSnap.data() as DataRecord);
+      });
+
+      // One-time migration if cloud has no schools yet but device has legacy local data
+      if (cloudUsers.length === 0 && localFallback.length > 0 && !migratedLocalRef.current) {
+        migratedLocalRef.current = true;
+        try {
+          for (const item of localFallback) {
+            const sanitized = sanitizeRecord(item);
+            await setDoc(doc(db, RECORDS_COLLECTION, sanitized.id), sanitized);
+          }
+          const migratedUsers = localFallback.filter((d) => d.type === 'user');
+          writeSyncMeta((prev) => ({ ...prev, usersAt: Date.now() }));
+          if (!initialRouteResolvedRef.current) {
+            initialRouteResolvedRef.current = true;
+            switchTab(migratedUsers.length === 0 ? 1 : 2);
+            setAuthPopupMode(migratedUsers.length === 0 ? 'signup' : 'login');
+          }
+          return true;
+        } catch (err) {
+          console.error('Ralat migrasi storan lokal ke awan:', err);
+        }
+      }
+
+      setAllData((prev) => {
+        const nonUsers = prev.filter((d) => d.type !== 'user');
+        const merged = [...cloudUsers, ...nonUsers];
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
+        return merged;
+      });
+
+      writeSyncMeta((prev) => ({ ...prev, usersAt: Date.now() }));
+
+      setCurrentUser((prevUser) => {
+        if (!prevUser) return null;
+        const updatedSelf = cloudUsers.find((r) => r.id === prevUser.id);
+        return updatedSelf || prevUser;
+      });
+
+      if (!initialRouteResolvedRef.current) {
+        initialRouteResolvedRef.current = true;
+        if (cloudUsers.length === 0) {
+          switchTab(1);
+          setAuthPopupMode('signup');
+        } else {
+          switchTab(2);
+          setAuthPopupMode('login');
+        }
+      }
+      return true;
+    } catch (error) {
+      const errMsg = error instanceof Error ? error.message : String(error);
+      if (errMsg.toLowerCase().includes('quota') || errMsg.includes('resource-exhausted')) {
+        if (!initialRouteResolvedRef.current) {
+          initialRouteResolvedRef.current = true;
+          const users = localFallback.filter((d) => d.type === 'user');
+          switchTab(users.length === 0 ? 1 : 2);
+        }
+        showMessage(
+          'Had bacaan harian Firestore telah penuh. Data cache lokal dipaparkan buat sementara.',
+          'error'
+        );
+        return false;
+      }
+      try {
+        handleFirestoreError(error, OperationType.LIST, RECORDS_COLLECTION);
+      } catch {
+        showMessage('Ralat memuat turun senarai sekolah dari awan', 'error');
+      }
+      return false;
+    } finally {
+      setIsSyncingCloud(false);
+    }
+  };
+
+  const fetchSchoolRecords = async (
+    schoolId: string,
+    forceRefresh = false
+  ): Promise<boolean> => {
+    if (!schoolId) return false;
+    const meta = readSyncMeta();
+    const lastSchoolSync = meta.schools?.[schoolId];
+    const hasFreshSchoolCache =
+      !forceRefresh &&
+      typeof lastSchoolSync === 'number' &&
+      Date.now() - lastSchoolSync < SCHOOL_SYNC_TTL_MS;
+
+    if (hasFreshSchoolCache) {
+      setLoadedSchoolIds((prev) => ({ ...prev, [schoolId]: true }));
+      return true;
+    }
+
+    setIsSyncingCloud(true);
+    try {
+      const schoolQuery = query(
+        collection(db, RECORDS_COLLECTION),
+        where('username', '==', schoolId)
+      );
+      const snapshot = await getDocs(schoolQuery);
+      const schoolRecords: DataRecord[] = [];
+      snapshot.forEach((docSnap) => {
+        const data = docSnap.data() as DataRecord;
+        if (data.type !== 'user') {
+          schoolRecords.push(data);
+        }
+      });
+
+      setAllData((prev) => {
+        const others = prev.filter((d) => d.type === 'user' || d.username !== schoolId);
+        const merged = [...others, ...schoolRecords];
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
+        return merged;
+      });
+
+      setLoadedSchoolIds((prev) => ({ ...prev, [schoolId]: true }));
+      writeSyncMeta((prev) => ({
+        ...prev,
+        schools: {
+          ...(prev.schools || {}),
+          [schoolId]: Date.now(),
+        },
+      }));
+      return true;
+    } catch (error) {
+      const errMsg = error instanceof Error ? error.message : String(error);
+      if (errMsg.toLowerCase().includes('quota') || errMsg.includes('resource-exhausted')) {
+        showMessage(
+          'Had bacaan harian Firestore telah penuh. Data cache lokal sekolah dipaparkan buat sementara.',
+          'error'
+        );
+        return false;
+      }
+      try {
+        handleFirestoreError(error, OperationType.LIST, `${RECORDS_COLLECTION}?username=${schoolId}`);
+      } catch {
+        showMessage('Ralat memuat turun data sekolah dari awan', 'error');
+      }
+      return false;
+    } finally {
+      setIsSyncingCloud(false);
+    }
+  };
+
+  const handleManualCloudSync = async () => {
+    if (isSyncingCloud) return;
+    const usersOk = await fetchSchoolUsers(true);
+    let schoolOk = true;
+    if (currentUser?.id) {
+      schoolOk = await fetchSchoolRecords(currentUser.id, true);
+    }
+    if (usersOk && schoolOk) {
+      showMessage('🔄 Data terkini dari awan berjaya disegerakkan.', 'success');
+    }
+  };
+
+  // Initial load: hydrate from localStorage cache, then fetch ONLY school directory (type == 'user')
   useEffect(() => {
     const localRaw = localStorage.getItem(STORAGE_KEY);
     let localParsed: DataRecord[] = [];
@@ -219,83 +606,32 @@ export default function App() {
       try {
         localParsed = JSON.parse(localRaw);
         setAllData(localParsed);
+        const cachedSchools: Record<string, boolean> = {};
+        const meta = readSyncMeta();
+        if (meta.schools) {
+          Object.keys(meta.schools).forEach((sid) => {
+            cachedSchools[sid] = true;
+          });
+        }
+        localParsed.forEach((rec) => {
+          if (rec.type !== 'user' && rec.username) {
+            cachedSchools[rec.username] = true;
+          }
+        });
+        setLoadedSchoolIds(cachedSchools);
       } catch (e) {
         console.error('Gagal menghuraikan data storan lokal:', e);
       }
     }
 
-    const q = query(
-      collection(db, RECORDS_COLLECTION),
-      where('type', 'in', ['user', 'teacher', 'class', 'subject', 'assignment', 'level'])
-    );
-
-    const unsubscribe = onSnapshot(
-      q,
-      async (snapshot) => {
-        const cloudRecords: DataRecord[] = [];
-        snapshot.forEach((docSnap) => {
-          cloudRecords.push(docSnap.data() as DataRecord);
-        });
-
-        // If cloud is empty on first sync but this device has local data, migrate local data to cloud
-        if (cloudRecords.length === 0 && localParsed.length > 0 && !migratedLocalRef.current) {
-          migratedLocalRef.current = true;
-          try {
-            for (const item of localParsed) {
-              const sanitized = sanitizeRecord(item);
-              await setDoc(doc(db, RECORDS_COLLECTION, sanitized.id), sanitized);
-            }
-            return;
-          } catch (err) {
-            console.error('Ralat migrasi storan lokal ke awan:', err);
-          }
-        }
-
-        setAllData(cloudRecords);
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(cloudRecords));
-
-        setCurrentUser((prevUser) => {
-          if (!prevUser) return null;
-          const updatedSelf = cloudRecords.find((r) => r.id === prevUser.id && r.type === 'user');
-          return updatedSelf || prevUser;
-        });
-
-        if (!initialRouteResolvedRef.current) {
-          initialRouteResolvedRef.current = true;
-          const users = cloudRecords.filter((d) => d.type === 'user');
-          if (users.length === 0) {
-            switchTab(1);
-            setAuthPopupMode('signup');
-          } else {
-            switchTab(2);
-            setAuthPopupMode('login');
-          }
-        }
-      },
-      (error) => {
-        const errMsg = error instanceof Error ? error.message : String(error);
-        if (errMsg.toLowerCase().includes('quota') || errMsg.includes('resource-exhausted')) {
-          if (!initialRouteResolvedRef.current) {
-            initialRouteResolvedRef.current = true;
-            const users = localParsed.filter((d) => d.type === 'user');
-            switchTab(users.length === 0 ? 1 : 2);
-          }
-          showMessage(
-            'Had bacaan harian Firestore telah penuh. Data cache lokal dipaparkan buat sementara.',
-            'error'
-          );
-          return;
-        }
-        try {
-          handleFirestoreError(error, OperationType.LIST, RECORDS_COLLECTION);
-        } catch {
-          showMessage('Ralat penyelarasan pangkalan data awan', 'error');
-        }
-      }
-    );
-
-    return () => unsubscribe();
+    void fetchSchoolUsers(false, localParsed);
   }, []);
+
+  // Scoped school load: fetch ONLY the logged-in school's records once upon login
+  useEffect(() => {
+    if (!currentUser?.id) return;
+    void fetchSchoolRecords(currentUser.id, false);
+  }, [currentUser?.id]);
 
   // Cloud SDK operations with optimistic state + localStorage backup
   const createRecord = async (item: DataRecord): Promise<{ isOk: boolean }> => {
@@ -653,6 +989,7 @@ export default function App() {
       setNewClassName('');
       setNewClassShortname('');
       setNewClassTeacher('');
+      setNewClassAssistantTeacher('');
     } else if (type === 'subject') {
       setNewSubjectName('');
       setNewSubjectShortname('');
@@ -814,6 +1151,7 @@ export default function App() {
     const name = newClassName.trim().toUpperCase();
     const shortname = newClassShortname.trim().toUpperCase();
     const teacherId = newClassTeacher;
+    const assistantTeacherId = newClassAssistantTeacher;
     const level = newClassLevel || resolveTahapFromTahun(year);
 
     if (!name) {
@@ -830,6 +1168,7 @@ export default function App() {
         subject: shortname,
         class_id: year,
         role: teacherId,
+        teacher_id: assistantTeacherId,
         level,
       };
       const result = await updateRecord(updated);
@@ -847,6 +1186,7 @@ export default function App() {
         subject: shortname,
         class_id: year,
         role: teacherId,
+        teacher_id: assistantTeacherId,
         level,
         username: currentUser.id,
       });
@@ -1007,6 +1347,7 @@ export default function App() {
       setNewClassName(item.name || '');
       setNewClassShortname(item.subject || '');
       setNewClassTeacher(item.role || '');
+      setNewClassAssistantTeacher(item.teacher_id || '');
       showForm('class');
     } else if (type === 'subjects') {
       setEditingItem(item);
@@ -1042,7 +1383,22 @@ export default function App() {
         const item = allData.find((d) => d.id === id);
         if (!item) return;
         if (item.type === 'user') {
-          const relatedRecords = allData.filter((d) => d.username === item.id);
+          let relatedRecords = allData.filter((d) => d.username === item.id && d.type !== 'user');
+          if (!loadedSchoolIds[item.id]) {
+            try {
+              const snap = await getDocs(
+                query(collection(db, RECORDS_COLLECTION), where('username', '==', item.id))
+              );
+              const cloudRelated: DataRecord[] = [];
+              snap.forEach((docSnap) => {
+                const data = docSnap.data() as DataRecord;
+                if (data.type !== 'user') cloudRelated.push(data);
+              });
+              relatedRecords = cloudRelated;
+            } catch (err) {
+              console.error('Ralat memuat turun rekod berkaitan sebelum padam:', err);
+            }
+          }
           for (const rel of relatedRecords) {
             await deleteRecord(rel);
           }
@@ -1098,6 +1454,16 @@ export default function App() {
               setExpandedSecondTeacherCells((prev) => ({ ...prev, [cellKey]: false }));
             }
             setExpandedThirdTeacherCells((prev) => ({ ...prev, [cellKey]: false }));
+          } else if (parseCombinedClassIds(existing.name).length > 0) {
+            const updated: DataRecord = {
+              ...existing,
+              teacher_id: '',
+              role: '',
+              subject: '',
+            };
+            await updateRecord(updated);
+            setExpandedSecondTeacherCells((prev) => ({ ...prev, [cellKey]: false }));
+            setExpandedThirdTeacherCells((prev) => ({ ...prev, [cellKey]: false }));
           } else {
             await deleteRecord(existing);
             setExpandedSecondTeacherCells((prev) => ({ ...prev, [cellKey]: false }));
@@ -1124,6 +1490,7 @@ export default function App() {
           teacher_id: teacherId,
           role: '',
           subject: '',
+          name: '',
           username: currentUser.id,
         };
         const result = await createRecord(newAssign);
@@ -1146,7 +1513,7 @@ export default function App() {
             };
             await updateRecord(updated);
             setExpandedThirdTeacherCells((prev) => ({ ...prev, [cellKey]: false }));
-          } else if (existing.teacher_id) {
+          } else if (existing.teacher_id || parseCombinedClassIds(existing.name).length > 0) {
             const updated: DataRecord = { ...existing, role: '' };
             await updateRecord(updated);
             setExpandedSecondTeacherCells((prev) => ({ ...prev, [cellKey]: false }));
@@ -1180,6 +1547,7 @@ export default function App() {
           teacher_id: teacherId,
           role: '',
           subject: '',
+          name: '',
           username: currentUser.id,
         };
         const result = await createRecord(newAssign);
@@ -1195,7 +1563,11 @@ export default function App() {
       if (teacherId === '') {
         setExpandedThirdTeacherCells((prev) => ({ ...prev, [cellKey]: false }));
         if (existing) {
-          if (existing.teacher_id || existing.role) {
+          if (
+            existing.teacher_id ||
+            existing.role ||
+            parseCombinedClassIds(existing.name).length > 0
+          ) {
             const updated: DataRecord = { ...existing, subject: '' };
             await updateRecord(updated);
           } else {
@@ -1222,6 +1594,7 @@ export default function App() {
           teacher_id: teacherId,
           role: '',
           subject: '',
+          name: '',
           username: currentUser.id,
         };
         const result = await createRecord(newAssign);
@@ -1233,6 +1606,197 @@ export default function App() {
           showMessage('Ralat pemetaan tugasan baru', 'error');
         }
       }
+    }
+  };
+
+  const getSymmetricPartnerIdsForCell = (classId: string, subjectId: string): string[] => {
+    if (!currentUser) return [];
+    const validClassIds = new Set(schoolClasses.map((c) => c.id));
+    const subjectAssigns = schoolAssignments.filter((a) => a.subject_id === subjectId);
+    const partners = new Set<string>();
+
+    const primary = subjectAssigns.find((a) => a.class_id === classId);
+    parseCombinedClassIds(primary?.name).forEach((pid) => {
+      if (pid !== classId && validClassIds.has(pid)) partners.add(pid);
+    });
+
+    subjectAssigns.forEach((a) => {
+      if (a.class_id && a.class_id !== classId && validClassIds.has(a.class_id)) {
+        if (parseCombinedClassIds(a.name).includes(classId)) {
+          partners.add(a.class_id);
+        }
+      }
+    });
+
+    return Array.from(partners);
+  };
+
+  const openCombineClassModal = (classId: string, subjectId: string) => {
+    if (!currentUser) {
+      showMessage('Akses disekat. Sila log masuk dahulu.', 'error');
+      return;
+    }
+    const existingPartners = getSymmetricPartnerIdsForCell(classId, subjectId);
+    setCombineModal({
+      isOpen: true,
+      classId,
+      subjectId,
+      selectedPartnerIds: existingPartners,
+      copyTeachersToEmptyPartners: true,
+      isSaving: false,
+    });
+  };
+
+  const saveCombineClasses = async (overridePartnerIds?: string[]) => {
+    if (!currentUser || !combineModal.classId || !combineModal.subjectId) return;
+
+    const { classId, subjectId, copyTeachersToEmptyPartners } = combineModal;
+    const chosenPartners = (overridePartnerIds ?? combineModal.selectedPartnerIds).filter(
+      (id) => id !== classId
+    );
+
+    setCombineModal((prev) => ({ ...prev, isSaving: true }));
+
+    try {
+      const subjectAssigns = allData.filter(
+        (a) =>
+          a.type === 'assignment' &&
+          a.username === currentUser.id &&
+          a.subject_id === subjectId
+      );
+      const byClassId = new Map<string, DataRecord>();
+      subjectAssigns.forEach((a) => {
+        if (a.class_id) byClassId.set(a.class_id, a);
+      });
+
+      const oldPartners = getSymmetricPartnerIdsForCell(classId, subjectId);
+      const newGroupSet = new Set<string>(chosenPartners.length > 0 ? [classId, ...chosenPartners] : []);
+      const oldGroupSet = new Set<string>([classId, ...oldPartners]);
+
+      // Track planned final partner sets for every touched class
+      const nextPartnersByClass = new Map<string, Set<string>>();
+
+      const ensureClassPartnerSet = (cid: string): Set<string> => {
+        let s = nextPartnersByClass.get(cid);
+        if (!s) {
+          s = new Set(parseCombinedClassIds(byClassId.get(cid)?.name));
+          nextPartnersByClass.set(cid, s);
+        }
+        return s;
+      };
+
+      // 1. Detach removed classes from old group cleanly
+      oldGroupSet.forEach((cid) => {
+        if (!newGroupSet.has(cid)) {
+          const s = ensureClassPartnerSet(cid);
+          oldGroupSet.forEach((memberId) => s.delete(memberId));
+        }
+      });
+
+      // 2. If any newly added partner belonged to another group, unlink it from those external peers
+      chosenPartners.forEach((pid) => {
+        const prevPeers = parseCombinedClassIds(byClassId.get(pid)?.name);
+        prevPeers.forEach((externalId) => {
+          if (!newGroupSet.has(externalId)) {
+            ensureClassPartnerSet(externalId).delete(pid);
+          }
+        });
+      });
+
+      // 3. Assign the symmetric group for all members of newGroupSet
+      if (newGroupSet.size > 1) {
+        newGroupSet.forEach((cid) => {
+          const s = new Set<string>();
+          newGroupSet.forEach((other) => {
+            if (other !== cid) s.add(other);
+          });
+          nextPartnersByClass.set(cid, s);
+        });
+      } else {
+        // Clear primary cell's partner list
+        nextPartnersByClass.set(classId, new Set());
+      }
+
+      const primaryAssign = byClassId.get(classId);
+      const primaryT1 = primaryAssign?.teacher_id || '';
+      const primaryT2 = primaryAssign?.role || '';
+      const primaryT3 = primaryAssign?.subject || '';
+      const primaryHasTeachers = Boolean(primaryT1 || primaryT2 || primaryT3);
+
+      const batch = writeBatch(db);
+      const upserts = new Map<string, DataRecord>();
+      const deletes = new Set<string>();
+      const baseTs = Date.now();
+      let newIdx = 0;
+
+      nextPartnersByClass.forEach((partnerSet, cid) => {
+        const existingRec = byClassId.get(cid);
+        const nameVal = Array.from(partnerSet).sort().join(',').slice(0, 200);
+
+        const shouldCopyTeachers =
+          cid !== classId &&
+          newGroupSet.has(cid) &&
+          copyTeachersToEmptyPartners &&
+          primaryHasTeachers &&
+          !existingRec?.teacher_id &&
+          !existingRec?.role &&
+          !existingRec?.subject;
+
+        const nextT1 = shouldCopyTeachers ? primaryT1 : existingRec?.teacher_id || '';
+        const nextT2 = shouldCopyTeachers ? primaryT2 : existingRec?.role || '';
+        const nextT3 = shouldCopyTeachers ? primaryT3 : existingRec?.subject || '';
+        const hasAnyTeacher = Boolean(nextT1 || nextT2 || nextT3);
+
+        if (!nameVal && !hasAnyTeacher) {
+          if (existingRec) {
+            deletes.add(existingRec.id);
+            batch.delete(doc(db, RECORDS_COLLECTION, existingRec.id));
+          }
+          return;
+        }
+
+        const recordToSave = sanitizeRecord({
+          id: existingRec?.id || `assign_${baseTs}_${newIdx++}`,
+          type: 'assignment',
+          class_id: cid,
+          subject_id: subjectId,
+          teacher_id: nextT1,
+          role: nextT2,
+          subject: nextT3,
+          name: nameVal,
+          username: currentUser.id,
+        });
+
+        upserts.set(recordToSave.id, recordToSave);
+        batch.set(doc(db, RECORDS_COLLECTION, recordToSave.id), recordToSave);
+      });
+
+      await batch.commit();
+
+      setAllData((prev) => {
+        const next = prev
+          .filter((d) => !deletes.has(d.id))
+          .map((d) => upserts.get(d.id) || d);
+        upserts.forEach((rec, id) => {
+          if (!prev.some((d) => d.id === id)) {
+            next.push(rec);
+          }
+        });
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+        return next;
+      });
+
+      setCombineModal((prev) => ({ ...prev, isOpen: false, isSaving: false }));
+      showMessage(
+        chosenPartners.length > 0
+          ? `✳️ Gabungan ${chosenPartners.length + 1} kelas dalam waktu sama berjaya disimpan!`
+          : 'Gabungan kelas untuk slot ini telah dibatalkan.',
+        'success'
+      );
+    } catch (error) {
+      console.error('Failed saving combined classes:', error);
+      setCombineModal((prev) => ({ ...prev, isSaving: false }));
+      showMessage('Ralat semasa menyimpan gabungan kelas.', 'error');
     }
   };
 
@@ -1709,6 +2273,10 @@ export default function App() {
               ? teachersForPdf.find((t) => t.id === cls.role)
               : null;
             const classTeacherName = classTeacherObj?.name || 'Tiada Guru Kelas';
+            const assistantTeacherObj = cls.teacher_id
+              ? teachersForPdf.find((t) => t.id === cls.teacher_id)
+              : null;
+            const assistantTeacherName = assistantTeacherObj?.name || '';
 
             const classTotalWaktu = subjectsForPdf.reduce((sum, subject) => {
               const assignment = assignmentsForPdf.find(
@@ -1750,32 +2318,72 @@ export default function App() {
             );
             rX += bilColW;
 
-            // KELAS + Jumlah Waktu & Nama Guru Kelas cell
+            // KELAS + Jumlah Waktu, Nama Guru Kelas & Nama Guru Penolong cell
             pdf.setFillColor(248, 250, 252);
             pdf.rect(rX, rY, kelasColW, rowH, 'FD');
-            pdf.setTextColor(15, 23, 42);
-            pdf.setFont('helvetica', 'bold');
-            drawFittedText(
-              `${String(cls.name || '').toUpperCase()} | Jumlah Waktu : ${classTotalWaktu}w`,
-              rX + 2,
-              rY + rowH * 0.41,
-              kelasColW - 3.5,
-              nameFontSize,
-              5.2,
-              'left'
-            );
+            if (assistantTeacherName) {
+              const kNameSize = Math.min(nameFontSize, Math.max(5.2, rowHPt * 0.3));
+              const kSubSize = Math.min(nameSubFontSize, Math.max(4.4, rowHPt * 0.24));
+              pdf.setTextColor(15, 23, 42);
+              pdf.setFont('helvetica', 'bold');
+              drawFittedText(
+                `${String(cls.name || '').toUpperCase()} | Jumlah Waktu : ${classTotalWaktu}w`,
+                rX + 2,
+                rY + rowH * 0.29,
+                kelasColW - 3.5,
+                kNameSize,
+                4.8,
+                'left'
+              );
 
-            pdf.setTextColor(79, 70, 229);
-            pdf.setFont('helvetica', 'bold');
-            drawFittedText(
-              String(classTeacherName).toUpperCase(),
-              rX + 2,
-              rY + rowH * 0.79,
-              kelasColW - 3.5,
-              nameSubFontSize,
-              4.6,
-              'left'
-            );
+              pdf.setTextColor(79, 70, 229);
+              pdf.setFont('helvetica', 'bold');
+              drawFittedText(
+                String(classTeacherName).toUpperCase(),
+                rX + 2,
+                rY + rowH * 0.59,
+                kelasColW - 3.5,
+                kSubSize,
+                4.2,
+                'left'
+              );
+
+              pdf.setTextColor(4, 120, 87);
+              pdf.setFont('helvetica', 'bold');
+              drawFittedText(
+                `PENOLONG: ${String(assistantTeacherName).toUpperCase()}`,
+                rX + 2,
+                rY + rowH * 0.87,
+                kelasColW - 3.5,
+                kSubSize * 0.95,
+                4.0,
+                'left'
+              );
+            } else {
+              pdf.setTextColor(15, 23, 42);
+              pdf.setFont('helvetica', 'bold');
+              drawFittedText(
+                `${String(cls.name || '').toUpperCase()} | Jumlah Waktu : ${classTotalWaktu}w`,
+                rX + 2,
+                rY + rowH * 0.41,
+                kelasColW - 3.5,
+                nameFontSize,
+                5.2,
+                'left'
+              );
+
+              pdf.setTextColor(79, 70, 229);
+              pdf.setFont('helvetica', 'bold');
+              drawFittedText(
+                String(classTeacherName).toUpperCase(),
+                rX + 2,
+                rY + rowH * 0.79,
+                kelasColW - 3.5,
+                nameSubFontSize,
+                4.6,
+                'left'
+              );
+            }
             rX += kelasColW;
 
             // Subject cells
@@ -1805,6 +2413,10 @@ export default function App() {
                   : cls.level === 'Tahap 3'
                   ? subject.subject_id || '0'
                   : subject.subject || '0';
+              const isCombinedSubject = parseCombinedClassIds(assignment?.name).some((pid) =>
+                classesForPdf.some((c) => c.id === pid)
+              );
+              const timeLabel = `${time} Wkt${isCombinedSubject ? ' *' : ''}`;
 
               const centerX = rX + subjColW / 2;
 
@@ -1850,7 +2462,7 @@ export default function App() {
                 pdf.setTextColor(100, 116, 139);
                 pdf.setFont('helvetica', 'bold');
                 drawFittedText(
-                  `${time} Wkt`,
+                  timeLabel,
                   centerX,
                   rY + rowH * 0.9,
                   subjColW - 1.2,
@@ -1883,7 +2495,7 @@ export default function App() {
                 pdf.setTextColor(100, 116, 139);
                 pdf.setFont('helvetica', 'bold');
                 drawFittedText(
-                  `${time} Wkt`,
+                  timeLabel,
                   centerX,
                   rY + rowH * 0.87,
                   subjColW - 1.2,
@@ -1908,7 +2520,7 @@ export default function App() {
                 pdf.setTextColor(100, 116, 139);
                 pdf.setFont('helvetica', 'bold');
                 drawFittedText(
-                  `${time} Wkt`,
+                  timeLabel,
                   centerX,
                   rY + rowH * 0.8,
                   subjColW - 1.2,
@@ -2229,25 +2841,12 @@ export default function App() {
             const rY = tableTopY + headerH + idx * rowH;
             let rX = marginX;
 
-            const teacherTotalWaktu = assignmentsForPdf
-              .filter(
-                (a) =>
-                  a.teacher_id === teacher.id ||
-                  a.role === teacher.id ||
-                  a.subject === teacher.id
-              )
-              .reduce((sum, a) => {
-                const cls = classesForPdf.find((c) => c.id === a.class_id);
-                const subj = subjectsForPdf.find((s) => s.id === a.subject_id);
-                if (!cls || !subj) return sum;
-                const t =
-                  cls.level === 'Tahap 1'
-                    ? parseFloat(subj.role || '0')
-                    : cls.level === 'Tahap 3'
-                    ? parseFloat(subj.subject_id || '0')
-                    : parseFloat(subj.subject || '0');
-                return sum + (Number.isFinite(t) ? t : 0);
-              }, 0);
+            const teacherTotalWaktu = computeTeacherTotalPeriods(
+              teacher.id,
+              assignmentsForPdf,
+              classesForPdf,
+              subjectsForPdf
+            );
 
             // BIL. cell
             pdf.setFillColor(248, 250, 252);
@@ -2304,26 +2903,18 @@ export default function App() {
                     a.subject === teacher.id)
               );
 
-              const matchedClasses = matchedAssignments
-                .map((a) => classesForPdf.find((c) => c.id === a.class_id))
-                .filter((c): c is DataRecord => Boolean(c));
+              const blocks = computeTeacherSubjectBlocks(
+                matchedAssignments,
+                classesForPdf,
+                subject
+              );
 
-              const totalTime = matchedClasses.reduce((sum, cls) => {
-                const t =
-                  cls.level === 'Tahap 1'
-                    ? parseFloat(subject.role || '0')
-                    : cls.level === 'Tahap 3'
-                    ? parseFloat(subject.subject_id || '0')
-                    : parseFloat(subject.subject || '0');
-                return sum + (Number.isFinite(t) ? t : 0);
-              }, 0);
+              const totalTime = blocks.reduce((sum, blk) => sum + blk.periods, 0);
 
               const centerX = rX + subjColW / 2;
 
-              if (matchedClasses.length > 0) {
-                const classLabels = matchedClasses.map((c) =>
-                  String(c.subject || c.name || '').toUpperCase()
-                );
+              if (blocks.length > 0) {
+                const classLabels = blocks.map((blk) => blk.shortLabel);
 
                 if (classLabels.length > 2) {
                   const mid = Math.ceil(classLabels.length / 2);
@@ -2535,6 +3126,7 @@ export default function App() {
         })),
         classes: schoolClasses.map((c) => {
           const classTeacher = c.role ? teacherMap.get(c.role) : undefined;
+          const assistantTeacher = c.teacher_id ? teacherMap.get(c.teacher_id) : undefined;
           return {
             id: c.id,
             name: c.name || '',
@@ -2543,6 +3135,8 @@ export default function App() {
             level: c.level || '',
             classTeacherId: c.role || '',
             classTeacherName: classTeacher ? classTeacher.name || '' : '',
+            assistantTeacherId: c.teacher_id || '',
+            assistantTeacherName: assistantTeacher ? assistantTeacher.name || '' : '',
           };
         }),
         subjects: schoolSubjects.map((s) => ({
@@ -2567,6 +3161,7 @@ export default function App() {
               shortName: t?.subject || '',
             };
           });
+          const combinedIds = parseCombinedClassIds(a.name).filter((pid) => classMap.has(pid));
           return {
             id: a.id,
             classId: a.class_id || '',
@@ -2577,6 +3172,11 @@ export default function App() {
             subjectShortName: subj?.class_id || '',
             teacherIds,
             teachers,
+            combinedClassIds: combinedIds,
+            combinedClasses: combinedIds.map((pid) => ({
+              id: pid,
+              name: classMap.get(pid)?.name || '',
+            })),
           };
         }),
         rawRecords: {
@@ -2640,19 +3240,18 @@ export default function App() {
   ) => {
     if (!currentUser && type !== 'users') {
       return (
-        <div className="col-span-full text-center py-12 text-slate-400 bg-slate-50 border border-dashed border-slate-200 rounded-2xl">
-          <span className="text-4xl block mb-2">🔒</span>
-          <p className="text-sm font-semibold">Sila log masuk untuk melihat rekod maklumat.</p>
+        <div className="col-span-full text-center py-12 text-slate-500 ios-glass-subpanel rounded-[20px]">
+          <p className="text-sm font-semibold text-slate-700">Sila log masuk untuk melihat rekod maklumat.</p>
+          <p className="text-xs text-slate-500 mt-1">Pilih atau log masuk profil sekolah anda terlebih dahulu.</p>
         </div>
       );
     }
 
     if (items.length === 0) {
       return (
-        <div className="col-span-full text-center py-12 text-slate-400 bg-slate-50 border border-dashed border-slate-200 rounded-2xl">
-          <span className="text-3xl block mb-2">📂</span>
-          <p className="text-sm font-semibold">Tiada sebarang data disimpan setakat ini.</p>
-          <p className="text-xs mt-1">Sila tambah rekod baru menggunakan butang di atas.</p>
+        <div className="col-span-full text-center py-12 text-slate-500 ios-glass-subpanel rounded-[20px]">
+          <p className="text-sm font-semibold text-slate-700">Tiada sebarang data disimpan setakat ini.</p>
+          <p className="text-xs text-slate-500 mt-1">Sila tambah rekod baru menggunakan butang di atas.</p>
         </div>
       );
     }
@@ -2664,24 +3263,24 @@ export default function App() {
         if (teacher && teacher.name) teacherName = teacher.name;
       }
 
-      const levelBadgeColor =
+      const levelTextColor =
         item.level === 'Tahap 1'
-          ? 'bg-blue-100 text-blue-800'
+          ? 'text-blue-700'
           : item.level === 'Tahap 3'
-          ? 'bg-purple-100 text-purple-800'
-          : 'bg-emerald-100 text-emerald-800';
+          ? 'text-purple-700'
+          : 'text-emerald-700';
 
       return (
         <div
           key={item.id}
-          className="bg-white border border-slate-200/80 p-5 rounded-xl shadow-xs hover:shadow-md hover:border-indigo-100 transition-all duration-200 flex flex-col justify-between"
+          className="bg-white/92 border border-slate-200/80 p-5 rounded-[20px] shadow-[0_6px_20px_-10px_rgba(15,23,42,0.08)] hover:shadow-[0_12px_28px_-12px_rgba(0,122,255,0.16)] hover:border-[#007AFF]/25 transition-all duration-200 flex flex-col justify-between"
         >
           <div className="space-y-3">
-            <div className="flex items-center justify-between">
-              <span className="w-6 h-6 rounded-full bg-indigo-50 text-indigo-700 font-bold text-xxs flex items-center justify-center">
-                #{index + 1}
+            <div className="flex items-center justify-between text-xs text-slate-400">
+              <span className="font-mono-num tabular-nums font-semibold">
+                {String(index + 1).padStart(2, '0')}
               </span>
-              <span className="text-lg">{getIcon(type)}</span>
+              <span className="text-sm opacity-80">{getIcon(type)}</span>
             </div>
 
             <div>
@@ -2719,70 +3318,78 @@ export default function App() {
                       .map((d) => `${d.class_id}_${d.subject_id}`)
                   ).size;
 
+                  const isSchoolStatsLoaded =
+                    currentUser?.id === item.id ||
+                    Boolean(loadedSchoolIds[item.id]) ||
+                    schoolTeacherIds.size > 0 ||
+                    schoolClassIds.size > 0 ||
+                    schoolSubjectIds.size > 0;
+
                   return (
                     <div className="flex items-start justify-between gap-3">
                       <div className="min-w-0 flex-1">
-                        <p className="font-extrabold text-slate-800 tracking-tight text-sm uppercase leading-tight truncate">
+                        <p className="font-extrabold text-slate-900 tracking-tight text-sm uppercase leading-tight truncate">
                           {item.name}
                         </p>
-                        <p className="text-xs font-semibold text-indigo-600 mt-1 uppercase truncate">
+                        <p className="text-xs font-semibold text-[#007AFF] mt-1 uppercase truncate">
                           {item.username}
                         </p>
-                        <p className="text-xs text-slate-400 mt-0.5">🔑 ••••••••</p>
                       </div>
-                      <div className="shrink-0 bg-slate-50 border border-slate-200/80 rounded-lg px-3 py-1.5 space-y-1 text-left">
-                        <p className="text-xs font-bold text-slate-700 whitespace-nowrap">
-                          Bil Guru :{' '}
-                          <span className="text-indigo-600">{schoolTeacherIds.size}</span>
+                      <div
+                        className="shrink-0 bg-slate-50/90 border border-slate-200/70 rounded-[12px] px-3 py-2 space-y-1 text-left"
+                        title={
+                          isSchoolStatsLoaded
+                            ? 'Statistik sekolah semasa'
+                            : 'Log masuk sekolah ini untuk memuatkan statistik bagi menjimatkan kuota bacaan Firestore'
+                        }
+                      >
+                        <p className="text-xs font-semibold text-slate-600 whitespace-nowrap flex items-center justify-between gap-3">
+                          <span>Guru</span>
+                          <span className="font-mono-num tabular-nums text-slate-900 font-bold">
+                            {isSchoolStatsLoaded ? schoolTeacherIds.size : '—'}
+                          </span>
                         </p>
-                        <p className="text-xs font-bold text-slate-700 whitespace-nowrap">
-                          Bil Kelas :{' '}
-                          <span className="text-indigo-600">{schoolClassIds.size}</span>
+                        <p className="text-xs font-semibold text-slate-600 whitespace-nowrap flex items-center justify-between gap-3">
+                          <span>Kelas</span>
+                          <span className="font-mono-num tabular-nums text-slate-900 font-bold">
+                            {isSchoolStatsLoaded ? schoolClassIds.size : '—'}
+                          </span>
                         </p>
-                        <p className="text-xs font-bold text-slate-700 whitespace-nowrap">
-                          Bil Slot :{' '}
-                          <span className="text-indigo-600">{filledSlotCount}</span>
+                        <p className="text-xs font-semibold text-slate-600 whitespace-nowrap flex items-center justify-between gap-3">
+                          <span>Slot</span>
+                          <span className="font-mono-num tabular-nums text-[#007AFF] font-bold">
+                            {isSchoolStatsLoaded ? filledSlotCount : '—'}
+                          </span>
                         </p>
                       </div>
                     </div>
                   );
                 })()
               ) : (
-                <p className="font-extrabold text-slate-800 tracking-tight text-sm uppercase leading-tight truncate">
+                <p className="font-extrabold text-slate-900 tracking-tight text-sm uppercase leading-tight truncate">
                   {item.name}
                 </p>
               )}
 
               {type === 'teachers' && (
-                <>
-                  <p className="text-xs font-semibold text-indigo-600 mt-1">
-                    Kod Singkatan: {item.subject || '-'}
-                  </p>
-                  <p className="text-xs text-slate-500 mt-1 flex items-center gap-1">
-                    ⚡ Had Waktu: <strong className="text-slate-700">{item.maxHours || 30} waktu</strong>
-                  </p>
-                </>
+                <div className="mt-1.5 flex items-center gap-2 text-xs text-slate-500">
+                  <span className="font-semibold text-[#007AFF]">{item.subject || '-'}</span>
+                  <span aria-hidden="true">·</span>
+                  <span className="tabular-nums">Had {item.maxHours || 30} waktu</span>
+                </div>
               )}
 
               {type === 'classes' && (
                 <>
-                  {item.subject && (
-                    <p className="text-xs font-semibold text-slate-500 mt-1">
-                      Nama Kelas (Short): <strong className="text-slate-700">{item.subject}</strong>
-                    </p>
-                  )}
-                  <p className="text-xs font-bold text-indigo-600 mt-1 uppercase truncate">
-                    👩‍🏫 Guru: {teacherName}
+                  <p className="text-xs font-semibold text-slate-700 mt-1 uppercase truncate">
+                    Guru Kelas: {teacherName}
                   </p>
-                  <div className="flex flex-wrap items-center gap-1.5 mt-2">
-                    {item.class_id && (
-                      <span className="inline-block px-2.5 py-0.5 text-[10px] font-bold bg-indigo-50 text-indigo-700 rounded-full">
-                        {item.class_id}
-                      </span>
-                    )}
-                    <span
-                      className={`inline-block px-2.5 py-0.5 text-[10px] font-bold ${levelBadgeColor} rounded-full`}
-                    >
+                  <div className="flex flex-wrap items-center gap-1.5 mt-1.5 text-xs text-slate-500">
+                    {item.subject && <span className="font-semibold text-slate-700">{item.subject}</span>}
+                    {item.subject && <span aria-hidden="true">·</span>}
+                    {item.class_id && <span>{item.class_id}</span>}
+                    {item.class_id && <span aria-hidden="true">·</span>}
+                    <span className={`font-semibold ${levelTextColor}`}>
                       {item.level || 'Tahap 1'}
                     </span>
                   </div>
@@ -2790,45 +3397,38 @@ export default function App() {
               )}
 
               {type === 'subjects' && (
-                <div className="mt-2 space-y-1">
+                <div className="mt-2 space-y-1 text-xs text-slate-500">
                   {item.class_id && (
-                    <p className="text-xs font-semibold text-indigo-600">
-                      Short (Subjek): {item.class_id}
+                    <p className="font-semibold text-[#007AFF]">
+                      Kod: {item.class_id}
                     </p>
                   )}
-                  <p className="text-xs text-slate-500">
-                    ⏰ Masa Tahap 1: <strong className="text-slate-700">{item.role || '0'} waktu</strong>
-                  </p>
-                  <p className="text-xs text-slate-500">
-                    ⏰ Masa Tahap 2: <strong className="text-slate-700">{item.subject || '0'} waktu</strong>
-                  </p>
-                  <p className="text-xs text-slate-500">
-                    ⏰ Masa Tahap 3: <strong className="text-slate-700">{item.subject_id || '0'} waktu</strong>
+                  <p className="tabular-nums">
+                    T1: <strong className="text-slate-800">{item.role || '0'}</strong> · T2:{' '}
+                    <strong className="text-slate-800">{item.subject || '0'}</strong> · T3:{' '}
+                    <strong className="text-slate-800">{item.subject_id || '0'}</strong> waktu
                   </p>
                 </div>
               )}
 
               {type === 'levels' && (
-                <>
-                  <p className="text-xs font-bold text-indigo-600 mt-1 uppercase truncate">
-                    📅 Tahun: {item.role || 'Tahun 1'}
-                  </p>
-                  <span
-                    className={`inline-block px-2.5 py-0.5 text-[10px] font-bold ${levelBadgeColor} rounded-full mt-2`}
-                  >
+                <div className="mt-1.5 flex items-center gap-2 text-xs">
+                  <span className="font-semibold text-slate-700">{item.role || 'Tahun 1'}</span>
+                  <span aria-hidden="true" className="text-slate-400">·</span>
+                  <span className={`font-semibold ${levelTextColor}`}>
                     {item.level || item.name || 'Tahap 1'}
                   </span>
-                </>
+                </div>
               )}
             </div>
           </div>
 
-          <div className="flex items-center space-x-2 mt-4 pt-3 border-t border-slate-100">
+          <div className="flex items-center gap-2 mt-4 pt-3 border-t border-slate-200/60">
             <button
               onClick={() => editItem(type, item.id)}
-              className="flex-1 py-1.5 bg-slate-50 hover:bg-indigo-50 border border-slate-200 hover:border-indigo-100 text-slate-600 hover:text-indigo-700 rounded-lg text-xs font-bold transition-all"
+              className="ios-press flex-1 py-2 bg-slate-100/80 hover:bg-[#007AFF]/10 border border-slate-200/70 hover:border-[#007AFF]/25 text-slate-700 hover:text-[#0066dd] rounded-[12px] text-xs font-semibold cursor-pointer"
             >
-              ✏️ Edit
+              Edit
             </button>
             <button
               onClick={() =>
@@ -2837,9 +3437,9 @@ export default function App() {
                   type === 'levels' ? `${item.name} - ${item.role}` : item.name || ''
                 )
               }
-              className="py-1.5 px-3 bg-slate-50 hover:bg-rose-50 border border-slate-200 hover:border-rose-100 text-slate-400 hover:text-rose-600 rounded-lg text-xs font-bold transition-all"
+              className="ios-press py-2 px-3.5 bg-slate-100/80 hover:bg-rose-50 border border-slate-200/70 hover:border-rose-200 text-slate-500 hover:text-rose-600 rounded-[12px] text-xs font-semibold cursor-pointer"
             >
-              🗑️ Padam
+              Padam
             </button>
           </div>
         </div>
@@ -2847,7 +3447,7 @@ export default function App() {
     });
   };
 
-  // Teacher Report Computation
+  // Teacher Report Computation (combined classes in same period count once per block)
   const teacherReportData = schoolTeachers.map((teacher) => {
     const teacherAssignments = schoolAssignments.filter(
       (a) =>
@@ -2855,57 +3455,40 @@ export default function App() {
         a.role === teacher.id ||
         a.subject === teacher.id
     );
-    const subjectMap: Record<
-      string,
-      {
-        subjectName: string;
-        timeT1: string;
-        timeT2: string;
-        timeT3: string;
-        classesT1: string[];
-        classesT2: string[];
-        classesT3: string[];
-      }
-    > = {};
 
-    teacherAssignments.forEach((assignment) => {
-      const subject = schoolSubjects.find((s) => s.id === assignment.subject_id);
-      const cls = schoolClasses.find((c) => c.id === assignment.class_id);
-      if (!subject || !cls) return;
+    const subjectIdsForTeacher = Array.from(
+      new Set(
+        teacherAssignments
+          .map((a) => a.subject_id)
+          .filter((sid): sid is string => Boolean(sid))
+      )
+    );
 
-      if (!subjectMap[subject.id]) {
-        subjectMap[subject.id] = {
+    const subjectsList = subjectIdsForTeacher
+      .map((sid) => {
+        const subject = schoolSubjects.find((s) => s.id === sid);
+        if (!subject) return null;
+        const forSubject = teacherAssignments.filter((a) => a.subject_id === sid);
+        const blocks = computeTeacherSubjectBlocks(forSubject, schoolClasses, subject);
+        if (blocks.length === 0) return null;
+        const subjectHours = blocks.reduce((sum, blk) => sum + blk.periods, 0);
+        return {
           subjectName: subject.name || '',
-          timeT1: subject.role || '0',
-          timeT2: subject.subject || '0',
-          timeT3: subject.subject_id || '0',
-          classesT1: [],
-          classesT2: [],
-          classesT3: [],
+          displayClasses: blocks.map((blk) => blk.fullLabel),
+          subjectHours,
         };
-      }
+      })
+      .filter(
+        (
+          item
+        ): item is { subjectName: string; displayClasses: string[]; subjectHours: number } =>
+          item !== null
+      )
+      .sort((a, b) => a.subjectName.localeCompare(b.subjectName, 'ms'));
 
-      if (cls.level === 'Tahap 1') {
-        subjectMap[subject.id].classesT1.push(cls.name || '');
-      } else if (cls.level === 'Tahap 3') {
-        subjectMap[subject.id].classesT3.push(cls.name || '');
-      } else {
-        subjectMap[subject.id].classesT2.push(cls.name || '');
-      }
-    });
+    const totalHours = subjectsList.reduce((sum, s) => sum + s.subjectHours, 0);
 
-    let totalHours = 0;
-    Object.values(subjectMap).forEach((subj) => {
-      const t1Count = subj.classesT1.length;
-      const t2Count = subj.classesT2.length;
-      const t3Count = subj.classesT3.length;
-      const t1Time = parseFloat(subj.timeT1) || 0;
-      const t2Time = parseFloat(subj.timeT2) || 0;
-      const t3Time = parseFloat(subj.timeT3) || 0;
-      totalHours += t1Count * t1Time + t2Count * t2Time + t3Count * t3Time;
-    });
-
-    return { teacher, subjects: Object.values(subjectMap), totalHours };
+    return { teacher, subjects: subjectsList, totalHours };
   });
 
   // Class Report Computation
@@ -2933,6 +3516,11 @@ export default function App() {
           .filter(Boolean)
           .join(' + ');
 
+        const combinedWithNames = getSymmetricPartnerIdsForCell(cls.id, subject.id)
+          .map((pid) => schoolClasses.find((c) => c.id === pid)?.name || '')
+          .filter(Boolean)
+          .sort((a, b) => a.localeCompare(b, 'ms', { numeric: true }));
+
         const time =
           cls.level === 'Tahap 1'
             ? subject.role || '0'
@@ -2943,9 +3531,19 @@ export default function App() {
           subjectName: subject.name || '',
           teacherName: teacherNames,
           time: parseFloat(time) || 0,
+          combinedWithNames,
         };
       })
-      .filter((item): item is { subjectName: string; teacherName: string; time: number } => item !== null);
+      .filter(
+        (
+          item
+        ): item is {
+          subjectName: string;
+          teacherName: string;
+          time: number;
+          combinedWithNames: string[];
+        } => item !== null
+      );
 
     const totalHours = subjectTeacherList.reduce((sum, item) => sum + item.time, 0);
     return {
@@ -2967,13 +3565,49 @@ export default function App() {
       {/* Main Container */}
       <div id="app" className="flex flex-col md:flex-row min-h-screen w-full transition-all duration-300">
         {/* SIDEBAR / NAVIGASI KIRI (Desktop Only) */}
-        <aside className="hidden md:flex flex-col w-72 bg-white border-r border-slate-200 shrink-0 shadow-sm">
+        <aside
+          className={`${
+            isSidebarHidden ? 'hidden' : 'hidden md:flex'
+          } ios-glass-sidebar flex-col w-72 shrink-0`}
+        >
           {/* Logo / Header */}
-          <div className="p-6 border-b border-slate-100">
-            <div className="flex items-center space-x-3">
-              <div className="p-2.5 bg-indigo-600 rounded-xl text-white shadow-md shadow-indigo-200">
+          <div className="p-5 border-b border-slate-200/60">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center space-x-3 min-w-0">
+                <div className="p-2.5 bg-gradient-to-br from-[#007AFF] to-[#5856D6] rounded-[14px] text-white shadow-md shadow-[#007AFF]/20 shrink-0">
+                  <svg
+                    className="w-5 h-5"
+                    fill="none"
+                    stroke="currentColor"
+                    viewBox="0 0 24 24"
+                    xmlns="http://www.w3.org/2000/svg"
+                  >
+                    <path
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      strokeWidth="2.2"
+                      d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"
+                    ></path>
+                  </svg>
+                </div>
+                <div className="min-w-0">
+                  <h1 id="app-title" className="text-base font-bold text-slate-900 tracking-tight leading-tight">
+                    Pemetaan Jadual
+                  </h1>
+                  <p id="welcome-message" className="text-xs text-slate-500 mt-0.5">
+                    Sistem Pengurusan Pintar
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsSidebarHidden(true)}
+                title="Sembunyikan Panel"
+                aria-label="Sembunyikan Panel"
+                className="ios-press p-2 rounded-[10px] text-slate-400 hover:text-[#007AFF] hover:bg-[#007AFF]/10 transition-colors shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#007AFF]"
+              >
                 <svg
-                  className="w-6 h-6"
+                  className="w-4 h-4"
                   fill="none"
                   stroke="currentColor"
                   viewBox="0 0 24 24"
@@ -2982,50 +3616,97 @@ export default function App() {
                   <path
                     strokeLinecap="round"
                     strokeLinejoin="round"
-                    strokeWidth="2.5"
-                    d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"
+                    strokeWidth="2"
+                    d="M11 19l-7-7 7-7m8 14l-7-7 7-7"
                   ></path>
                 </svg>
-              </div>
-              <div>
-                <h1 id="app-title" className="text-lg font-bold text-slate-900 tracking-tight leading-tight">
-                  Pemetaan Jadual
-                </h1>
-                <p id="welcome-message" className="text-xs text-slate-500 mt-0.5">
-                  Sistem Pengurusan Pintar
-                </p>
-              </div>
+              </button>
             </div>
           </div>
 
-          {/* Profil Sekolah Aktif */}
+          {/* Profil Sekolah Aktif & Mod Paparan */}
           <div
             id="school-profile-badge"
-            className={`px-6 py-4 bg-slate-50 border-b border-slate-100 ${currentUser ? '' : 'hidden'}`}
+            className="px-5 py-3.5 bg-white/55 border-b border-slate-200/60"
           >
-            <div className="flex items-center space-x-3">
-              <div
-                className="w-8 h-8 rounded-full bg-indigo-100 flex items-center justify-center text-indigo-700 font-bold text-xs uppercase"
-                id="school-initials"
+            <div className="flex items-center justify-between gap-2.5">
+              {currentUser ? (
+                <div className="flex items-center space-x-3 min-w-0">
+                  <div
+                    className="w-9 h-9 rounded-[11px] bg-[#007AFF]/12 flex items-center justify-center text-[#0066dd] font-bold text-xs uppercase shrink-0"
+                    id="school-initials"
+                  >
+                    {currentUser.name ? currentUser.name.substring(0, 2) : 'SC'}
+                  </div>
+                  <div className="overflow-hidden">
+                    <p className="text-[11px] font-medium text-slate-500 truncate">
+                      {currentUser.username || 'Sekolah Aktif'}
+                    </p>
+                    <p className="text-sm font-bold text-slate-900 truncate" id="school-name-badge">
+                      {currentUser.name || '-'}
+                    </p>
+                  </div>
+                </div>
+              ) : (
+                <div className="flex items-center space-x-3 min-w-0">
+                  <div
+                    className="w-9 h-9 rounded-[11px] bg-[#007AFF]/12 flex items-center justify-center text-[#0066dd] font-bold text-xs uppercase shrink-0"
+                    id="school-initials"
+                  >
+                    {isDarkMode ? 'DM' : 'LM'}
+                  </div>
+                  <div className="overflow-hidden">
+                    <p className="text-[11px] font-medium text-slate-500 truncate">
+                      Tema Paparan
+                    </p>
+                    <p className="text-sm font-bold text-slate-900 truncate" id="school-name-badge">
+                      {isDarkMode ? 'Mod Gelap' : 'Mod Cerah'}
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              <button
+                type="button"
+                id="dark-mode-toggle"
+                onClick={() => setIsDarkMode((prev) => !prev)}
+                aria-pressed={isDarkMode}
+                aria-label={isDarkMode ? 'Tukar ke Mod Cerah' : 'Tukar ke Mod Gelap'}
+                title={isDarkMode ? 'Tukar ke Mod Cerah' : 'Tukar ke Mod Gelap'}
+                className={`ios-press w-9 h-9 rounded-[11px] flex items-center justify-center shrink-0 cursor-pointer border transition-colors ${
+                  isDarkMode
+                    ? 'bg-amber-400/15 hover:bg-amber-400/25 text-amber-300 border-amber-400/25'
+                    : 'bg-slate-200/75 hover:bg-[#007AFF]/12 text-slate-600 hover:text-[#007AFF] border-slate-200/80'
+                }`}
               >
-                {currentUser?.name ? currentUser.name.substring(0, 2) : 'SC'}
-              </div>
-              <div className="overflow-hidden">
-                <p className="text-xs font-semibold text-slate-500 uppercase tracking-wider truncate">
-                  {currentUser?.username || 'Sekolah Aktif'}
-                </p>
-                <p className="text-sm font-bold text-slate-800 truncate" id="school-name-badge">
-                  {currentUser?.name || '-'}
-                </p>
-              </div>
+                {isDarkMode ? (
+                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      strokeWidth="2"
+                      d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364 6.364l-.707-.707M6.343 6.343l-.707-.707m12.728 0l-.707.707M6.343 17.657l-.707.707M16 12a4 4 0 11-8 0 4 4 0 018 0z"
+                    />
+                  </svg>
+                ) : (
+                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      strokeWidth="2"
+                      d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z"
+                    />
+                  </svg>
+                )}
+              </button>
             </div>
           </div>
 
           {/* Navigation Links Group */}
-          <div className="flex-1 overflow-y-auto px-4 py-6 space-y-7 custom-scrollbar">
+          <div className="flex-1 overflow-y-auto px-3.5 py-5 space-y-6 custom-scrollbar">
             {/* Kumpulan Utama */}
             <div>
-              <p className="px-3 text-xs font-semibold text-slate-400 uppercase tracking-wider mb-2">
+              <p className="px-3 text-[11px] font-semibold text-slate-400 tracking-wide mb-2">
                 Papan Utama
               </p>
               <div className="space-y-1">
@@ -3033,11 +3714,11 @@ export default function App() {
                   onClick={() => switchTab(2)}
                   id="sidebar-tab-2"
                   className={`sidebar-link ${
-                    currentTab === 2 ? 'active' : ''
-                  } w-full flex items-center space-x-3 px-3 py-2.5 rounded-lg text-slate-600 hover:bg-slate-50 hover:text-slate-900 font-medium text-sm`}
+                    currentTab === 2 ? 'active' : 'text-slate-600 hover:bg-slate-900/[0.04] hover:text-slate-900'
+                  } w-full flex items-center space-x-3 px-3 py-2.5 font-medium text-sm whitespace-nowrap cursor-pointer`}
                 >
                   <svg
-                    className="w-5 h-5"
+                    className="w-[18px] h-[18px] shrink-0"
                     fill="none"
                     stroke="currentColor"
                     viewBox="0 0 24 24"
@@ -3046,21 +3727,21 @@ export default function App() {
                     <path
                       strokeLinecap="round"
                       strokeLinejoin="round"
-                      strokeWidth="2"
+                      strokeWidth="1.9"
                       d="M11 16l-4-4m0 0l4-4m-4 4h14m-5 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h7a3 3 0 013 3v1"
                     ></path>
                   </svg>
-                  <span>🔑 Log Masuk &amp; Sekolah</span>
+                  <span className="truncate">Log Masuk &amp; Sekolah</span>
                 </button>
                 <button
                   onClick={() => switchTab(1)}
                   id="sidebar-tab-1"
                   className={`sidebar-link ${
-                    currentTab === 1 ? 'active' : ''
-                  } w-full flex items-center space-x-3 px-3 py-2.5 rounded-lg text-slate-600 hover:bg-slate-50 hover:text-slate-900 font-medium text-sm`}
+                    currentTab === 1 ? 'active' : 'text-slate-600 hover:bg-slate-900/[0.04] hover:text-slate-900'
+                  } w-full flex items-center space-x-3 px-3 py-2.5 font-medium text-sm whitespace-nowrap cursor-pointer`}
                 >
                   <svg
-                    className="w-5 h-5"
+                    className="w-[18px] h-[18px] shrink-0"
                     fill="none"
                     stroke="currentColor"
                     viewBox="0 0 24 24"
@@ -3069,31 +3750,31 @@ export default function App() {
                     <path
                       strokeLinecap="round"
                       strokeLinejoin="round"
-                      strokeWidth="2"
+                      strokeWidth="1.9"
                       d="M18 9v3m0 0v3m0-3h3m-3 0h-3m-2-5a4 4 0 11-8 0 4 4 0 018 0zM3 20a6 6 0 0112 0v1H3v-1z"
                     ></path>
                   </svg>
-                  <span>🏫 Daftar Sekolah Baru</span>
+                  <span className="truncate">Daftar Sekolah Baru</span>
                 </button>
               </div>
             </div>
 
             {/* Kumpulan Data Asas */}
             <div id="nav-group-data">
-              <p className="px-3 text-xs font-semibold text-slate-400 uppercase tracking-wider mb-2">
+              <p className="px-3 text-[11px] font-semibold text-slate-400 tracking-wide mb-2">
                 Maklumat Asas
               </p>
               <div className="space-y-1">
                 <button
                   onClick={() => navigateToSecuredTab(3)}
                   id="sidebar-tab-3"
-                  className={`sidebar-link ${!currentUser ? 'locked' : ''} ${
+                  className={`sidebar-link ${!currentUser ? 'locked text-slate-400' : 'text-slate-600 hover:bg-slate-900/[0.04] hover:text-slate-900'} ${
                     currentTab === 3 ? 'active' : ''
-                  } w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-slate-400 hover:bg-slate-50 font-medium text-sm`}
+                  } w-full flex items-center justify-between px-3 py-2.5 font-medium text-sm whitespace-nowrap cursor-pointer`}
                 >
-                  <div className="flex items-center space-x-3">
+                  <div className="flex items-center space-x-3 min-w-0">
                     <svg
-                      className="w-5 h-5"
+                      className="w-[18px] h-[18px] shrink-0"
                       fill="none"
                       stroke="currentColor"
                       viewBox="0 0 24 24"
@@ -3102,24 +3783,24 @@ export default function App() {
                       <path
                         strokeLinecap="round"
                         strokeLinejoin="round"
-                        strokeWidth="2"
+                        strokeWidth="1.9"
                         d="M12 4.354a4 4 0 110 5.292M15 21H3v-1a6 6 0 0112 0v1zm0 0h6v-1a6 6 0 00-9-5.197M13 7a4 4 0 11-8 0 4 4 0 018 0z"
                       ></path>
                     </svg>
-                    <span>👨‍🏫 Pengurusan Guru</span>
+                    <span className="truncate">Pengurusan Guru</span>
                   </div>
-                  {!currentUser && <span className="lock-icon text-xs">🔒</span>}
+                  {!currentUser && <span className="lock-icon text-xs opacity-60">🔒</span>}
                 </button>
                 <button
                   onClick={() => navigateToSecuredTab(10)}
                   id="sidebar-tab-10"
-                  className={`sidebar-link ${!currentUser ? 'locked' : ''} ${
+                  className={`sidebar-link ${!currentUser ? 'locked text-slate-400' : 'text-slate-600 hover:bg-slate-900/[0.04] hover:text-slate-900'} ${
                     currentTab === 10 ? 'active' : ''
-                  } w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-slate-400 hover:bg-slate-50 font-medium text-sm`}
+                  } w-full flex items-center justify-between px-3 py-2.5 font-medium text-sm whitespace-nowrap cursor-pointer`}
                 >
-                  <div className="flex items-center space-x-3">
+                  <div className="flex items-center space-x-3 min-w-0">
                     <svg
-                      className="w-5 h-5"
+                      className="w-[18px] h-[18px] shrink-0"
                       fill="none"
                       stroke="currentColor"
                       viewBox="0 0 24 24"
@@ -3128,24 +3809,24 @@ export default function App() {
                       <path
                         strokeLinecap="round"
                         strokeLinejoin="round"
-                        strokeWidth="2"
+                        strokeWidth="1.9"
                         d="M7 7h.01M7 3h5c.512 0 1.024.195 1.414.586l7 7a2 2 0 010 2.828l-7 7a2 2 0 01-2.828 0l-7-7A1.994 1.994 0 013 12V7a4 4 0 014-4z"
                       ></path>
                     </svg>
-                    <span>🏷️ Pengurusan Tahap</span>
+                    <span className="truncate">Pengurusan Tahap</span>
                   </div>
-                  {!currentUser && <span className="lock-icon text-xs">🔒</span>}
+                  {!currentUser && <span className="lock-icon text-xs opacity-60">🔒</span>}
                 </button>
                 <button
                   onClick={() => navigateToSecuredTab(4)}
                   id="sidebar-tab-4"
-                  className={`sidebar-link ${!currentUser ? 'locked' : ''} ${
+                  className={`sidebar-link ${!currentUser ? 'locked text-slate-400' : 'text-slate-600 hover:bg-slate-900/[0.04] hover:text-slate-900'} ${
                     currentTab === 4 ? 'active' : ''
-                  } w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-slate-400 hover:bg-slate-50 font-medium text-sm`}
+                  } w-full flex items-center justify-between px-3 py-2.5 font-medium text-sm whitespace-nowrap cursor-pointer`}
                 >
-                  <div className="flex items-center space-x-3">
+                  <div className="flex items-center space-x-3 min-w-0">
                     <svg
-                      className="w-5 h-5"
+                      className="w-[18px] h-[18px] shrink-0"
                       fill="none"
                       stroke="currentColor"
                       viewBox="0 0 24 24"
@@ -3154,24 +3835,24 @@ export default function App() {
                       <path
                         strokeLinecap="round"
                         strokeLinejoin="round"
-                        strokeWidth="2"
+                        strokeWidth="1.9"
                         d="M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16m14 0h2m-2 0h-5m-9 0H3m2 0h5M9 7h1m-1 4h1m4-4h1m-1 4h1m-5 10v-5a1 1 0 011-1h2a1 1 0 011 1v5m-4 0h4"
                       ></path>
                     </svg>
-                    <span>🏫 Pengurusan Kelas</span>
+                    <span className="truncate">Pengurusan Kelas</span>
                   </div>
-                  {!currentUser && <span className="lock-icon text-xs">🔒</span>}
+                  {!currentUser && <span className="lock-icon text-xs opacity-60">🔒</span>}
                 </button>
                 <button
                   onClick={() => navigateToSecuredTab(5)}
                   id="sidebar-tab-5"
-                  className={`sidebar-link ${!currentUser ? 'locked' : ''} ${
+                  className={`sidebar-link ${!currentUser ? 'locked text-slate-400' : 'text-slate-600 hover:bg-slate-900/[0.04] hover:text-slate-900'} ${
                     currentTab === 5 ? 'active' : ''
-                  } w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-slate-400 hover:bg-slate-50 font-medium text-sm`}
+                  } w-full flex items-center justify-between px-3 py-2.5 font-medium text-sm whitespace-nowrap cursor-pointer`}
                 >
-                  <div className="flex items-center space-x-3">
+                  <div className="flex items-center space-x-3 min-w-0">
                     <svg
-                      className="w-5 h-5"
+                      className="w-[18px] h-[18px] shrink-0"
                       fill="none"
                       stroke="currentColor"
                       viewBox="0 0 24 24"
@@ -3180,33 +3861,33 @@ export default function App() {
                       <path
                         strokeLinecap="round"
                         strokeLinejoin="round"
-                        strokeWidth="2"
+                        strokeWidth="1.9"
                         d="M12 6.253v13m0-13C10.832 5.477 9.246 5 7.5 5S4.168 5.477 3 6.253v13C4.168 18.477 5.754 18 7.5 18s3.332.477 4.5 1.253m0-13C13.168 5.477 14.754 5 16.5 5c1.747 0 3.332.477 4.5 1.253v13C19.832 18.477 18.247 18 16.5 18c-1.746 0-3.332.477-4.5 1.253"
                       ></path>
                     </svg>
-                    <span>📚 Mata Pelajaran</span>
+                    <span className="truncate">Mata Pelajaran</span>
                   </div>
-                  {!currentUser && <span className="lock-icon text-xs">🔒</span>}
+                  {!currentUser && <span className="lock-icon text-xs opacity-60">🔒</span>}
                 </button>
               </div>
             </div>
 
             {/* Pemetaan & Laporan */}
             <div id="nav-group-mapping">
-              <p className="px-3 text-xs font-semibold text-slate-400 uppercase tracking-wider mb-2">
+              <p className="px-3 text-[11px] font-semibold text-slate-400 tracking-wide mb-2">
                 Pemetaan &amp; Analisis
               </p>
               <div className="space-y-1">
                 <button
                   onClick={() => navigateToSecuredTab(6)}
                   id="sidebar-tab-6"
-                  className={`sidebar-link ${!currentUser ? 'locked' : ''} ${
+                  className={`sidebar-link ${!currentUser ? 'locked text-slate-400' : 'text-slate-600 hover:bg-slate-900/[0.04] hover:text-slate-900'} ${
                     currentTab === 6 ? 'active' : ''
-                  } w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-slate-400 hover:bg-slate-50 font-medium text-sm`}
+                  } w-full flex items-center justify-between px-3 py-2.5 font-medium text-sm whitespace-nowrap cursor-pointer`}
                 >
-                  <div className="flex items-center space-x-3">
+                  <div className="flex items-center space-x-3 min-w-0">
                     <svg
-                      className="w-5 h-5"
+                      className="w-[18px] h-[18px] shrink-0"
                       fill="none"
                       stroke="currentColor"
                       viewBox="0 0 24 24"
@@ -3215,24 +3896,24 @@ export default function App() {
                       <path
                         strokeLinecap="round"
                         strokeLinejoin="round"
-                        strokeWidth="2"
-                        d="M9 5H7a2 2 0 00-2-2H7a2 2 0 00-2 2v16m14 0h2m-2 0h-5m-9 0H3m2 0h5M9 7h1m-1 4h1m4-4h1m-1 4h1m-5 10v-5a1 1 0 011-1h2a1 1 0 011 1v5m-4 0h4"
+                        strokeWidth="1.9"
+                        d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2"
                       ></path>
                     </svg>
-                    <span>✏️ Matriks Pengajaran</span>
+                    <span className="truncate">Matriks Pengajaran</span>
                   </div>
-                  {!currentUser && <span className="lock-icon text-xs">🔒</span>}
+                  {!currentUser && <span className="lock-icon text-xs opacity-60">🔒</span>}
                 </button>
                 <button
                   onClick={() => navigateToSecuredTab(7)}
                   id="sidebar-tab-7"
-                  className={`sidebar-link ${!currentUser ? 'locked' : ''} ${
+                  className={`sidebar-link ${!currentUser ? 'locked text-slate-400' : 'text-slate-600 hover:bg-slate-900/[0.04] hover:text-slate-900'} ${
                     currentTab === 7 ? 'active' : ''
-                  } w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-slate-400 hover:bg-slate-50 font-medium text-sm`}
+                  } w-full flex items-center justify-between px-3 py-2.5 font-medium text-sm whitespace-nowrap cursor-pointer`}
                 >
-                  <div className="flex items-center space-x-3">
+                  <div className="flex items-center space-x-3 min-w-0">
                     <svg
-                      className="w-5 h-5"
+                      className="w-[18px] h-[18px] shrink-0"
                       fill="none"
                       stroke="currentColor"
                       viewBox="0 0 24 24"
@@ -3241,24 +3922,24 @@ export default function App() {
                       <path
                         strokeLinecap="round"
                         strokeLinejoin="round"
-                        strokeWidth="2"
+                        strokeWidth="1.9"
                         d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14m-6 0h6"
                       ></path>
                     </svg>
-                    <span>📊 Laporan Pemetaan Guru</span>
+                    <span className="truncate">Laporan Pemetaan Guru</span>
                   </div>
-                  {!currentUser && <span className="lock-icon text-xs">🔒</span>}
+                  {!currentUser && <span className="lock-icon text-xs opacity-60">🔒</span>}
                 </button>
                 <button
                   onClick={() => navigateToSecuredTab(8)}
                   id="sidebar-tab-8"
-                  className={`sidebar-link ${!currentUser ? 'locked' : ''} ${
+                  className={`sidebar-link ${!currentUser ? 'locked text-slate-400' : 'text-slate-600 hover:bg-slate-900/[0.04] hover:text-slate-900'} ${
                     currentTab === 8 ? 'active' : ''
-                  } w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-slate-400 hover:bg-slate-50 font-medium text-sm`}
+                  } w-full flex items-center justify-between px-3 py-2.5 font-medium text-sm whitespace-nowrap cursor-pointer`}
                 >
-                  <div className="flex items-center space-x-3">
+                  <div className="flex items-center space-x-3 min-w-0">
                     <svg
-                      className="w-5 h-5"
+                      className="w-[18px] h-[18px] shrink-0"
                       fill="none"
                       stroke="currentColor"
                       viewBox="0 0 24 24"
@@ -3267,30 +3948,30 @@ export default function App() {
                       <path
                         strokeLinecap="round"
                         strokeLinejoin="round"
-                        strokeWidth="2"
+                        strokeWidth="1.9"
                         d="M11 3.055A9.001 9.001 0 1020.945 13H11V3.055z"
                       ></path>
                       <path
                         strokeLinecap="round"
                         strokeLinejoin="round"
-                        strokeWidth="2"
+                        strokeWidth="1.9"
                         d="M20.488 9H15V3.512A9.025 9.025 0 0120.488 9z"
                       ></path>
                     </svg>
-                    <span>📈 Laporan Pemetaan Kelas</span>
+                    <span className="truncate">Laporan Pemetaan Kelas</span>
                   </div>
-                  {!currentUser && <span className="lock-icon text-xs">🔒</span>}
+                  {!currentUser && <span className="lock-icon text-xs opacity-60">🔒</span>}
                 </button>
                 <button
                   onClick={() => navigateToSecuredTab(9)}
                   id="sidebar-tab-9"
-                  className={`sidebar-link ${!currentUser ? 'locked' : ''} ${
+                  className={`sidebar-link ${!currentUser ? 'locked text-slate-400' : 'text-slate-600 hover:bg-slate-900/[0.04] hover:text-slate-900'} ${
                     currentTab === 9 ? 'active' : ''
-                  } w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-slate-400 hover:bg-slate-50 font-medium text-sm`}
+                  } w-full flex items-center justify-between px-3 py-2.5 font-medium text-sm whitespace-nowrap cursor-pointer`}
                 >
-                  <div className="flex items-center space-x-3">
+                  <div className="flex items-center space-x-3 min-w-0">
                     <svg
-                      className="w-5 h-5"
+                      className="w-[18px] h-[18px] shrink-0"
                       fill="none"
                       stroke="currentColor"
                       viewBox="0 0 24 24"
@@ -3299,24 +3980,24 @@ export default function App() {
                       <path
                         strokeLinecap="round"
                         strokeLinejoin="round"
-                        strokeWidth="2"
+                        strokeWidth="1.9"
                         d="M17 17h2a2 2 0 002-2v-4a2 2 0 00-2-2H5a2 2 0 00-2 2v4a2 2 0 002 2h2m2 4h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2zm8-12V5a2 2 0 00-2-2H9a2 2 0 00-2 2v4h10z"
                       ></path>
                     </svg>
-                    <span>🖨️ Pemetaan Kelas PDF</span>
+                    <span className="truncate">Pemetaan Kelas PDF</span>
                   </div>
-                  {!currentUser && <span className="lock-icon text-xs">🔒</span>}
+                  {!currentUser && <span className="lock-icon text-xs opacity-60">🔒</span>}
                 </button>
                 <button
                   onClick={() => navigateToSecuredTab(11)}
                   id="sidebar-tab-11"
-                  className={`sidebar-link ${!currentUser ? 'locked' : ''} ${
+                  className={`sidebar-link ${!currentUser ? 'locked text-slate-400' : 'text-slate-600 hover:bg-slate-900/[0.04] hover:text-slate-900'} ${
                     currentTab === 11 ? 'active' : ''
-                  } w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-slate-400 hover:bg-slate-50 font-medium text-sm`}
+                  } w-full flex items-center justify-between px-3 py-2.5 font-medium text-sm whitespace-nowrap cursor-pointer`}
                 >
-                  <div className="flex items-center space-x-3">
+                  <div className="flex items-center space-x-3 min-w-0">
                     <svg
-                      className="w-5 h-5"
+                      className="w-[18px] h-[18px] shrink-0"
                       fill="none"
                       stroke="currentColor"
                       viewBox="0 0 24 24"
@@ -3325,36 +4006,45 @@ export default function App() {
                       <path
                         strokeLinecap="round"
                         strokeLinejoin="round"
-                        strokeWidth="2"
+                        strokeWidth="1.9"
                         d="M17 17h2a2 2 0 002-2v-4a2 2 0 00-2-2H5a2 2 0 00-2 2v4a2 2 0 002 2h2m2 4h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2zm8-12V5a2 2 0 00-2-2H9a2 2 0 00-2 2v4h10z"
                       ></path>
                     </svg>
-                    <span>🖨️ Pemetaan Guru PDF</span>
+                    <span className="truncate">Pemetaan Guru PDF</span>
                   </div>
-                  {!currentUser && <span className="lock-icon text-xs">🔒</span>}
+                  {!currentUser && <span className="lock-icon text-xs opacity-60">🔒</span>}
                 </button>
               </div>
             </div>
           </div>
 
           {/* Footer Info */}
-          <div className="p-4 border-t border-slate-100 bg-slate-50 text-center">
+          <div className="p-4 border-t border-slate-200/60 text-center">
             <p className="text-xxs text-slate-400 font-medium">
-              &copy; 2026 Sistem Pemetaan Jadual v2.0 by king/nothing
+              &copy; 2026 Sistem Pemetaan Jadual · king/nothing
             </p>
           </div>
         </aside>
 
         {/* MOBILE BAR / BOTTOM NAVIGATION (Mobile Only) */}
-        <header className="md:hidden bg-indigo-600 text-white px-4 py-3 flex items-center justify-between shadow-md">
-          <div className="flex items-center space-x-2">
-            <span className="text-xl">📅</span>
-            <h1 className="text-md font-bold tracking-tight">Sistem Jadual</h1>
+        <header className="md:hidden ios-glass-bar border-x-0 border-t-0 px-4 py-2.5 flex items-center justify-between sticky top-0 z-30">
+          <div className="flex items-center space-x-2.5">
+            <div className="p-1.5 bg-gradient-to-br from-[#007AFF] to-[#5856D6] rounded-[10px] text-white">
+              <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  strokeWidth="2.2"
+                  d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"
+                ></path>
+              </svg>
+            </div>
+            <h1 className="text-sm font-bold tracking-tight text-slate-900">Pemetaan Jadual</h1>
           </div>
           <div className="flex items-center space-x-2">
             <button
               onClick={() => switchTab(2)}
-              className="px-2.5 py-1 bg-indigo-700 hover:bg-indigo-800 rounded text-xs font-semibold"
+              className="ios-press px-3 py-1.5 bg-[#007AFF]/10 text-[#0066dd] rounded-[10px] text-xs font-semibold"
             >
               Sekolah
             </button>
@@ -3362,7 +4052,7 @@ export default function App() {
               id="mobile-logout-indicator"
               className={`${
                 currentUser ? '' : 'hidden'
-              } px-2 py-1 bg-rose-600 hover:bg-rose-700 rounded text-xs font-semibold`}
+              } ios-press px-3 py-1.5 bg-rose-500/12 text-rose-600 rounded-[10px] text-xs font-semibold`}
               onClick={handleLogout}
             >
               Keluar
@@ -3371,58 +4061,105 @@ export default function App() {
         </header>
 
         {/* Bottom Mobile Nav Bar */}
-        <div className="md:hidden fixed bottom-0 left-0 right-0 bg-white border-t border-slate-200 z-40 flex justify-around py-2 shadow-lg">
+        <div className="md:hidden fixed bottom-0 left-0 right-0 ios-dock z-40 flex justify-around py-1.5 px-2">
           <button
             onClick={() => switchTab(2)}
-            className="mobile-nav-btn flex flex-col items-center justify-center text-slate-500 hover:text-indigo-600"
+            className={`mobile-nav-btn flex flex-col items-center justify-center py-1 px-3 rounded-[12px] min-h-[44px] ${
+              currentTab === 2 ? 'text-[#007AFF] font-semibold' : 'text-slate-500'
+            }`}
           >
-            <span className="text-lg">🔑</span>
+            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.9" d="M11 16l-4-4m0 0l4-4m-4 4h14m-5 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h7a3 3 0 013 3v1" />
+            </svg>
             <span className="text-[10px] mt-0.5">Sekolah</span>
           </button>
           <button
             onClick={() => navigateToSecuredTab(3)}
-            className="mobile-nav-btn flex flex-col items-center justify-center text-slate-400 hover:text-indigo-600"
+            className={`mobile-nav-btn flex flex-col items-center justify-center py-1 px-3 rounded-[12px] min-h-[44px] ${
+              currentTab === 3 ? 'text-[#007AFF] font-semibold' : 'text-slate-500'
+            }`}
           >
-            <span className="text-lg">👨‍🏫</span>
+            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.9" d="M12 4.354a4 4 0 110 5.292M15 21H3v-1a6 6 0 0112 0v1zm0 0h6v-1a6 6 0 00-9-5.197M13 7a4 4 0 11-8 0 4 4 0 018 0z" />
+            </svg>
             <span className="text-[10px] mt-0.5">Guru</span>
           </button>
           <button
             onClick={() => navigateToSecuredTab(4)}
-            className="mobile-nav-btn flex flex-col items-center justify-center text-slate-400 hover:text-indigo-600"
+            className={`mobile-nav-btn flex flex-col items-center justify-center py-1 px-3 rounded-[12px] min-h-[44px] ${
+              currentTab === 4 ? 'text-[#007AFF] font-semibold' : 'text-slate-500'
+            }`}
           >
-            <span className="text-lg">🏫</span>
+            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.9" d="M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16m14 0h2m-2 0h-5m-9 0H3m2 0h5" />
+            </svg>
             <span className="text-[10px] mt-0.5">Kelas</span>
           </button>
           <button
             onClick={() => navigateToSecuredTab(6)}
-            className="mobile-nav-btn flex flex-col items-center justify-center text-slate-400 hover:text-indigo-600"
+            className={`mobile-nav-btn flex flex-col items-center justify-center py-1 px-3 rounded-[12px] min-h-[44px] ${
+              currentTab === 6 ? 'text-[#007AFF] font-semibold' : 'text-slate-500'
+            }`}
           >
-            <span className="text-lg">✏️</span>
+            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.9" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2" />
+            </svg>
             <span className="text-[10px] mt-0.5">Pemetaan</span>
           </button>
           <button
             onClick={() => navigateToSecuredTab(9)}
-            className="mobile-nav-btn flex flex-col items-center justify-center text-slate-400 hover:text-indigo-600"
+            className={`mobile-nav-btn flex flex-col items-center justify-center py-1 px-3 rounded-[12px] min-h-[44px] ${
+              currentTab === 9 ? 'text-[#007AFF] font-semibold' : 'text-slate-500'
+            }`}
           >
-            <span className="text-lg">🖨️</span>
+            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.9" d="M17 17h2a2 2 0 002-2v-4a2 2 0 00-2-2H5a2 2 0 00-2 2v4a2 2 0 002 2h2m2 4h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2z" />
+            </svg>
             <span className="text-[10px] mt-0.5">Cetak</span>
           </button>
         </div>
 
         {/* MAIN WINDOW / KANDUNGAN UTAMA */}
-        <main className="flex-1 overflow-y-auto px-4 py-6 md:p-8 lg:p-10 pb-20 md:pb-8">
-          {/* Top Dynamic Header with Status */}
-          <div className="max-w-7xl mx-auto mb-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-            <div>
-              <h2 id="section-header-title" className="text-2xl md:text-3xl font-bold text-slate-900 tracking-tight">
-                {headerTitle}
-              </h2>
-              <p id="section-header-desc" className="text-slate-500 text-sm mt-1">
-                {headerDesc}
-              </p>
+        <main className="flex-1 overflow-y-auto px-4 py-5 md:p-7 lg:p-9 pb-24 md:pb-10">
+          {/* Top Dynamic Frosted Glass Bar */}
+          <div className="max-w-7xl mx-auto mb-6 ios-glass-bar rounded-[20px] px-4 py-3 md:px-6 md:py-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+            <div className="flex items-start gap-3 min-w-0">
+              {isSidebarHidden && (
+                <button
+                  type="button"
+                  onClick={() => setIsSidebarHidden(false)}
+                  title="Tunjuk Panel Navigasi"
+                  aria-label="Tunjuk Panel Navigasi"
+                  className="ios-press hidden md:inline-flex items-center gap-1.5 px-3 py-2 mt-0.5 bg-white/90 hover:bg-[#007AFF]/10 text-slate-700 hover:text-[#007AFF] border border-slate-200/80 hover:border-[#007AFF]/25 rounded-[12px] text-xs font-semibold shrink-0 cursor-pointer whitespace-nowrap"
+                >
+                  <svg
+                    className="w-4 h-4"
+                    fill="none"
+                    stroke="currentColor"
+                    viewBox="0 0 24 24"
+                    xmlns="http://www.w3.org/2000/svg"
+                  >
+                    <path
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      strokeWidth="2"
+                      d="M13 5l7 7-7 7M5 5l7 7-7 7"
+                    ></path>
+                  </svg>
+                  <span>Panel</span>
+                </button>
+              )}
+              <div className="min-w-0">
+                <h2 id="section-header-title" className="text-xl md:text-2xl font-extrabold text-slate-900 tracking-tight leading-snug">
+                  {headerTitle}
+                </h2>
+                <p id="section-header-desc" className="text-slate-500 text-xs md:text-sm mt-0.5 truncate">
+                  {headerDesc}
+                </p>
+              </div>
             </div>
             {/* Status & Auth Trigger */}
-            <div className="flex items-center gap-3 self-start sm:self-center">
+            <div className="flex items-center gap-2.5 self-start sm:self-center shrink-0">
               {!currentUser && (
                 <button
                   type="button"
@@ -3430,27 +4167,35 @@ export default function App() {
                     setAuthPopupMode('login');
                     setAuthPopupOpen(true);
                   }}
-                  className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold rounded-lg shadow-sm transition-all whitespace-nowrap shrink-0 cursor-pointer"
+                  className="ios-press px-4 py-2 bg-[#007AFF] hover:bg-[#0066dd] text-white text-xs font-semibold rounded-[12px] shadow-sm shadow-[#007AFF]/20 whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   Log Masuk / Daftar
                 </button>
               )}
-              <div className="flex items-center gap-2">
-                <span className="flex h-3.5 w-3.5 relative">
-                  <span
-                    id="pulse-dot"
-                    className={`animate-ping absolute inline-flex h-full w-full rounded-full ${
-                      currentUser ? 'bg-emerald-400' : 'bg-amber-400'
-                    } opacity-75`}
-                  ></span>
-                  <span
-                    id="status-dot"
-                    className={`relative inline-flex rounded-full h-3.5 w-3.5 ${
-                      currentUser ? 'bg-emerald-500' : 'bg-amber-500'
-                    }`}
-                  ></span>
-                </span>
-                <span id="status-text" className="text-sm font-semibold text-slate-600">
+              <button
+                type="button"
+                onClick={handleManualCloudSync}
+                disabled={isSyncingCloud}
+                title="Segerkan data terkini dari pangkalan data awan"
+                className="ios-press px-3 py-2 bg-white/85 hover:bg-[#007AFF]/10 text-slate-700 hover:text-[#0066dd] border border-slate-200/80 hover:border-[#007AFF]/25 rounded-[12px] text-xs font-semibold flex items-center gap-1.5 disabled:opacity-60 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <svg
+                  className={`w-3.5 h-3.5 ${isSyncingCloud ? 'animate-spin text-[#007AFF]' : ''}`}
+                  fill="none"
+                  stroke="currentColor"
+                  viewBox="0 0 24 24"
+                >
+                  <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeWidth="2"
+                    d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"
+                  />
+                </svg>
+                <span className="hidden sm:inline">{isSyncingCloud ? 'Menyegerak...' : 'Segerkan'}</span>
+              </button>
+              <div className="flex items-center gap-1.5 pl-1">
+                <span id="status-text" className="text-xs font-semibold text-slate-700 whitespace-nowrap">
                   {currentUser ? currentUser.name : 'Belum Log Masuk'}
                 </span>
               </div>
@@ -3463,13 +4208,13 @@ export default function App() {
             {currentTab === 1 && (
               <div
                 id="section-1"
-                className="tab-content bg-white rounded-2xl shadow-sm border border-slate-200/80 p-6 md:p-8 fade-in"
+                className="tab-content ios-glass-surface rounded-[24px] p-6 md:p-8 fade-in"
               >
                 <div className="max-w-2xl">
-                  <div className="flex items-center space-x-3 mb-6">
-                    <div className="p-2 bg-indigo-50 text-indigo-600 rounded-lg">
+                  <div className="flex items-center space-x-3.5 mb-5">
+                    <div className="w-11 h-11 rounded-[14px] bg-gradient-to-br from-[#007AFF] to-[#5856D6] text-white flex items-center justify-center shadow-[0_6px_16px_-4px_rgba(0,122,255,0.4)] shrink-0">
                       <svg
-                        className="w-6 h-6"
+                        className="w-5 h-5"
                         fill="none"
                         stroke="currentColor"
                         viewBox="0 0 24 24"
@@ -3483,19 +4228,20 @@ export default function App() {
                         ></path>
                       </svg>
                     </div>
-                    <h3 className="text-xl font-bold text-slate-900">
-                      Pendaftaran Kod &amp; Profil Sekolah Baru
-                    </h3>
+                    <div>
+                      <h3 className="text-xl font-bold text-slate-900 tracking-tight">
+                        Pendaftaran Kod &amp; Profil Sekolah Baru
+                      </h3>
+                      <p className="text-slate-500 text-xs mt-0.5">
+                        Pengenalan unik pangkalan data sekolah anda untuk akses bila-bila masa.
+                      </p>
+                    </div>
                   </div>
 
-                  <p className="text-slate-600 text-sm mb-6">
-                    Daftarkan kod sekolah anda sebagai pengenalan unik pangkalan data. Anda boleh mengakses semula data pemetaan anda bila-bila masa menggunakan kod dan kata laluan ini.
-                  </p>
-
-                  <div className="space-y-4 mb-6 bg-slate-50 p-5 rounded-xl border border-slate-100">
+                  <div className="space-y-4 mb-6 ios-glass-subpanel p-5 rounded-[18px]">
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                       <div>
-                        <label className="block text-xs font-bold text-slate-600 uppercase tracking-wider mb-2">
+                        <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1.5">
                           Kod Sekolah
                         </label>
                         <input
@@ -3504,11 +4250,11 @@ export default function App() {
                           value={newUserName}
                           onChange={(e) => setNewUserName(e.target.value)}
                           placeholder="Contoh: ABA1001"
-                          className="w-full px-4 py-2.5 border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 focus:outline-none transition-all uppercase placeholder-slate-400"
+                          className="w-full px-3.5 py-2.5 bg-white/90 border border-slate-200/90 rounded-[12px] focus:ring-4 focus:ring-[#007AFF]/15 focus:border-[#007AFF] focus:outline-none transition-all uppercase placeholder-slate-400 text-sm font-medium text-slate-900"
                         />
                       </div>
                       <div>
-                        <label className="block text-xs font-bold text-slate-600 uppercase tracking-wider mb-2">
+                        <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1.5">
                           Nama Sekolah
                         </label>
                         <input
@@ -3517,12 +4263,12 @@ export default function App() {
                           value={newUserUsername}
                           onChange={(e) => setNewUserUsername(e.target.value)}
                           placeholder="Contoh: SK CONVENT SENTUL"
-                          className="w-full px-4 py-2.5 border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 focus:outline-none transition-all uppercase placeholder-slate-400"
+                          className="w-full px-3.5 py-2.5 bg-white/90 border border-slate-200/90 rounded-[12px] focus:ring-4 focus:ring-[#007AFF]/15 focus:border-[#007AFF] focus:outline-none transition-all uppercase placeholder-slate-400 text-sm font-medium text-slate-900"
                         />
                       </div>
                     </div>
                     <div>
-                      <label className="block text-xs font-bold text-slate-600 uppercase tracking-wider mb-2">
+                      <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1.5">
                         Kata Laluan Sekolah
                       </label>
                       <div className="relative">
@@ -3532,57 +4278,72 @@ export default function App() {
                           value={newUserPassword}
                           onChange={(e) => setNewUserPassword(e.target.value)}
                           placeholder="Min. 4 Aksara"
-                          className="w-full px-4 py-2.5 border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 focus:outline-none transition-all placeholder-slate-400"
+                          className="w-full px-3.5 py-2.5 pr-11 bg-white/90 border border-slate-200/90 rounded-[12px] focus:ring-4 focus:ring-[#007AFF]/15 focus:border-[#007AFF] focus:outline-none transition-all placeholder-slate-400 text-sm text-slate-900"
                         />
                         <button
                           type="button"
                           onClick={() => setShowNewUserPassword((v) => !v)}
-                          className="absolute inset-y-0 right-0 px-3 flex items-center text-slate-400 hover:text-slate-600"
+                          aria-label={showNewUserPassword ? 'Sembunyikan kata laluan' : 'Tunjukkan kata laluan'}
+                          className="absolute inset-y-0 right-0 px-3.5 flex items-center text-slate-400 hover:text-[#007AFF] transition-colors cursor-pointer"
                         >
-                          👁️
+                          {showNewUserPassword ? (
+                            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.9" d="M13.875 18.825A10.05 10.05 0 0112 19c-4.478 0-8.268-2.943-9.543-7a9.97 9.97 0 011.563-3.029m5.858.908a3 3 0 114.243 4.243M9.878 9.878l4.242 4.242M9.88 9.88l-3.29-3.29m7.532 7.532l3.29 3.29M3 3l3.59 3.59m0 0A9.953 9.953 0 0112 5c4.478 0 8.268 2.943 9.543 7a10.025 10.025 0 01-4.132 5.411m0 0L21 21" />
+                            </svg>
+                          ) : (
+                            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.9" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
+                              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.9" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z" />
+                            </svg>
+                          )}
                         </button>
                       </div>
                     </div>
                   </div>
 
-                  <div className="flex flex-wrap gap-3">
+                  <div className="flex flex-wrap items-center gap-2.5">
                     <button
                       id="save-user-btn"
                       disabled={savingUser}
                       onClick={saveUser}
-                      className="px-5 py-2.5 bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 font-semibold shadow-sm shadow-indigo-100 flex items-center gap-2 transition-all"
+                      className="ios-press px-5 py-2.5 bg-[#007AFF] hover:bg-[#0066dd] text-white rounded-[12px] font-semibold text-sm shadow-[0_6px_16px_-4px_rgba(0,122,255,0.42)] flex items-center gap-2 cursor-pointer disabled:opacity-60"
                     >
-                      <span>{savingUser ? '⏳ Menyimpan...' : '💾 Simpan Profil'}</span>
+                      <span>{savingUser ? 'Menyimpan...' : 'Simpan Profil'}</span>
                     </button>
                     <button
                       onClick={() => {
                         hideForm('user');
                         switchTab(2);
                       }}
-                      className="px-5 py-2.5 bg-slate-100 text-slate-700 hover:bg-slate-200 rounded-lg font-semibold transition-all"
+                      className="ios-press px-5 py-2.5 bg-slate-200/70 hover:bg-slate-200 text-slate-700 rounded-[12px] font-semibold text-sm cursor-pointer"
                     >
                       Batal
                     </button>
                     <button
                       onClick={injectDemoData}
-                      className="px-5 py-2.5 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 rounded-lg font-bold border border-emerald-200/50 flex items-center gap-1 transition-all ml-auto"
+                      className="ios-press px-4 py-2.5 bg-emerald-500/10 hover:bg-emerald-500/15 text-emerald-700 rounded-[12px] font-semibold text-sm border border-emerald-500/20 flex items-center gap-1.5 ml-auto cursor-pointer"
                     >
-                      ⚡ Guna Contoh Data (Demo)
+                      <span>Guna Contoh Data (Demo)</span>
                     </button>
                   </div>
                 </div>
 
                 {/* List of Registered Schools for Admin Reference */}
-                <div className="mt-12 pt-8 border-t border-slate-200">
-                  <h4 className="text-md font-bold text-slate-800 mb-4 flex items-center gap-2">
-                    <span>📋 Senarai Sekolah Berdaftar</span>
-                    <span
-                      id="registered-schools-count"
-                      className="px-2.5 py-0.5 text-xs bg-slate-100 text-slate-700 rounded-full font-bold"
-                    >
-                      {usersList.length}
+                <div className="mt-10 pt-8 border-t border-slate-200/70">
+                  <div className="flex items-baseline justify-between mb-4">
+                    <h4 className="text-base font-bold text-slate-900 tracking-tight">
+                      Senarai Sekolah Berdaftar
+                    </h4>
+                    <span className="text-xs font-semibold text-slate-500">
+                      <span
+                        id="registered-schools-count"
+                        className="font-mono-num tabular-nums font-bold text-[#007AFF]"
+                      >
+                        {usersList.length}
+                      </span>{' '}
+                      sekolah berdaftar
                     </span>
-                  </h4>
+                  </div>
                   <div id="users-list" className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
                     {renderCardList(
                       'users',
@@ -3602,55 +4363,71 @@ export default function App() {
             {currentTab === 2 && (
               <div
                 id="section-2"
-                className="tab-content bg-white rounded-2xl shadow-sm border border-slate-200/80 p-6 md:p-8 fade-in"
+                className="tab-content ios-glass-surface rounded-[24px] p-6 md:p-8 fade-in"
               >
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
                   {/* Left Info Panel */}
                   <div className="lg:col-span-7 space-y-6">
-                    <div className="inline-flex items-center px-3 py-1 bg-indigo-50 text-indigo-700 rounded-full text-xs font-bold uppercase tracking-wider">
+                    <p className="text-[11px] font-bold text-[#007AFF] uppercase tracking-[0.14em]">
                       Sistem Pemetaan v2.0 Premium
-                    </div>
+                    </p>
                     <h3 className="text-3xl font-extrabold text-slate-900 tracking-tight leading-tight">
                       Urus Tugasan Guru &amp; Kelas Secara Sistematik
                     </h3>
-                    <p className="text-slate-600 text-base leading-relaxed">
+                    <p className="text-slate-600 text-sm md:text-base leading-relaxed">
                       Sistem ini membolehkan Penolong Kanan Pentadbiran memetakan guru-guru mata pelajaran ke kelas dengan pengesanan beban tugas yang sistematik bagi memastikan pembahagian jadual adalah seimbang di seluruh sekolah.
                     </p>
 
                     {/* Quick Feature List */}
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                      <div className="flex items-start space-x-3">
-                        <span className="text-indigo-600 text-lg">💡</span>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
+                      <div className="flex items-start space-x-3 ios-glass-subpanel rounded-[16px] p-3.5">
+                        <div className="w-8 h-8 rounded-[10px] bg-[#007AFF]/10 text-[#007AFF] flex items-center justify-center shrink-0">
+                          <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
+                          </svg>
+                        </div>
                         <div>
-                          <h4 className="text-sm font-bold text-slate-800">Had Waktu Guru</h4>
-                          <p className="text-xs text-slate-500 mt-0.5">
+                          <h4 className="text-sm font-bold text-slate-900">Had Waktu Guru</h4>
+                          <p className="text-xs text-slate-500 mt-0.5 leading-relaxed">
                             Analisis visual waktu mengajar mingguan guru berbanding had beban tugas.
                           </p>
                         </div>
                       </div>
-                      <div className="flex items-start space-x-3">
-                        <span className="text-indigo-600 text-lg">✏️</span>
+                      <div className="flex items-start space-x-3 ios-glass-subpanel rounded-[16px] p-3.5">
+                        <div className="w-8 h-8 rounded-[10px] bg-[#5856D6]/10 text-[#5856D6] flex items-center justify-center shrink-0">
+                          <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 6a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2H6a2 2 0 01-2-2V6zM14 6a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2h-2a2 2 0 01-2-2V6zM4 16a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2H6a2 2 0 01-2-2v-2zM14 16a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2h-2a2 2 0 01-2-2v-2z" />
+                          </svg>
+                        </div>
                         <div>
-                          <h4 className="text-sm font-bold text-slate-800">Fleksibiliti Pemetaan</h4>
-                          <p className="text-xs text-slate-500 mt-0.5">
+                          <h4 className="text-sm font-bold text-slate-900">Fleksibiliti Pemetaan</h4>
+                          <p className="text-xs text-slate-500 mt-0.5 leading-relaxed">
                             Seorang guru boleh memegang subjek yang sama merentas pelbagai kelas berbeza.
                           </p>
                         </div>
                       </div>
-                      <div className="flex items-start space-x-3">
-                        <span className="text-indigo-600 text-lg">📈</span>
+                      <div className="flex items-start space-x-3 ios-glass-subpanel rounded-[16px] p-3.5">
+                        <div className="w-8 h-8 rounded-[10px] bg-emerald-500/10 text-emerald-600 flex items-center justify-center shrink-0">
+                          <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z" />
+                          </svg>
+                        </div>
                         <div>
-                          <h4 className="text-sm font-bold text-slate-800">Laporan Komprehensif</h4>
-                          <p className="text-xs text-slate-500 mt-0.5">
+                          <h4 className="text-sm font-bold text-slate-900">Laporan Komprehensif</h4>
+                          <p className="text-xs text-slate-500 mt-0.5 leading-relaxed">
                             Laporan pemetaan guru, kelas dan jumlah waktu dihitung secara automatik.
                           </p>
                         </div>
                       </div>
-                      <div className="flex items-start space-x-3">
-                        <span className="text-indigo-600 text-lg">🖨️</span>
+                      <div className="flex items-start space-x-3 ios-glass-subpanel rounded-[16px] p-3.5">
+                        <div className="w-8 h-8 rounded-[10px] bg-amber-500/10 text-amber-600 flex items-center justify-center shrink-0">
+                          <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M17 17h2a2 2 0 002-2v-4a2 2 0 00-2-2H5a2 2 0 00-2 2v4a2 2 0 002 2h2m2 4h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2zm8-12V5a2 2 0 00-2-2H9a2 2 0 00-2 2v4h10z" />
+                          </svg>
+                        </div>
                         <div>
-                          <h4 className="text-sm font-bold text-slate-800">Cetak PDF</h4>
-                          <p className="text-xs text-slate-500 mt-0.5">
+                          <h4 className="text-sm font-bold text-slate-900">Cetak PDF</h4>
+                          <p className="text-xs text-slate-500 mt-0.5 leading-relaxed">
                             Eksport jadual matriks pemetaan lengkap bersaiz A4 landskap.
                           </p>
                         </div>
@@ -3659,13 +4436,13 @@ export default function App() {
                   </div>
 
                   {/* Right Login Form */}
-                  <div className="lg:col-span-5 bg-slate-50 p-6 rounded-2xl border border-slate-100 shadow-sm">
-                    <h4 className="text-lg font-bold text-slate-900 mb-4">Log Masuk Ke Sekolah</h4>
+                  <div className="lg:col-span-5 ios-glass-subpanel p-6 rounded-[22px]">
+                    <h4 className="text-lg font-bold text-slate-900 tracking-tight mb-4">Log Masuk Ke Sekolah</h4>
 
                     {!currentUser ? (
                       <div id="logged-out-form-group" className="space-y-4">
                         <div className="space-y-2">
-                          <label className="block text-xs font-bold text-slate-600 uppercase tracking-wider">
+                          <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider">
                             Masukkan Atau Pilih Kod Sekolah
                           </label>
                           <input
@@ -3687,7 +4464,7 @@ export default function App() {
                               setSelectedUserId(matched ? matched.id : '');
                             }}
                             placeholder="Taip Kod Sekolah (cth: ABA1001)..."
-                            className="w-full px-4 py-2.5 border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 focus:outline-none bg-white transition-all uppercase placeholder-slate-400 text-sm font-semibold"
+                            className="w-full px-3.5 py-2.5 bg-white/90 border border-slate-200/90 rounded-[12px] focus:ring-4 focus:ring-[#007AFF]/15 focus:border-[#007AFF] focus:outline-none transition-all uppercase placeholder-slate-400 text-sm font-semibold text-slate-900"
                           />
                           <select
                             id="user-select"
@@ -3698,7 +4475,7 @@ export default function App() {
                               const found = usersList.find((u) => u.id === id);
                               setLoginSchoolCode(found ? found.name || '' : '');
                             }}
-                            className="w-full px-4 py-2.5 border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 focus:outline-none bg-white transition-all text-sm"
+                            className="w-full px-3.5 py-2.5 bg-white/90 border border-slate-200/90 rounded-[12px] focus:ring-4 focus:ring-[#007AFF]/15 focus:border-[#007AFF] focus:outline-none transition-all text-sm text-slate-800"
                           >
                             <option value="">-- Atau Pilih Dari Senarai Sekolah --</option>
                             {usersList.map((user) => (
@@ -3710,7 +4487,7 @@ export default function App() {
                         </div>
 
                         <div>
-                          <label className="block text-xs font-bold text-slate-600 uppercase tracking-wider mb-2">
+                          <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1.5">
                             Kata Laluan Sekolah
                           </label>
                           <div className="relative">
@@ -3721,14 +4498,24 @@ export default function App() {
                               value={loginPassword}
                               onChange={(e) => setLoginPassword(e.target.value)}
                               placeholder="Masukkan kata laluan"
-                              className="w-full px-4 py-2.5 border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 focus:outline-none transition-all placeholder-slate-400"
+                              className="w-full px-3.5 py-2.5 pr-11 bg-white/90 border border-slate-200/90 rounded-[12px] focus:ring-4 focus:ring-[#007AFF]/15 focus:border-[#007AFF] focus:outline-none transition-all placeholder-slate-400 text-sm text-slate-900"
                             />
                             <button
                               type="button"
                               onClick={() => setShowLoginPassword((v) => !v)}
-                              className="absolute inset-y-0 right-0 px-3 flex items-center text-slate-400 hover:text-slate-600"
+                              aria-label={showLoginPassword ? 'Sembunyikan kata laluan' : 'Tunjukkan kata laluan'}
+                              className="absolute inset-y-0 right-0 px-3.5 flex items-center text-slate-400 hover:text-[#007AFF] transition-colors cursor-pointer"
                             >
-                              👁️
+                              {showLoginPassword ? (
+                                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.9" d="M13.875 18.825A10.05 10.05 0 0112 19c-4.478 0-8.268-2.943-9.543-7a9.97 9.97 0 011.563-3.029m5.858.908a3 3 0 114.243 4.243M9.878 9.878l4.242 4.242M9.88 9.88l-3.29-3.29m7.532 7.532l3.29 3.29M3 3l3.59 3.59m0 0A9.953 9.953 0 0112 5c4.478 0 8.268 2.943 9.543 7a10.025 10.025 0 01-4.132 5.411m0 0L21 21" />
+                                </svg>
+                              ) : (
+                                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.9" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
+                                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.9" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z" />
+                                </svg>
+                              )}
                             </button>
                           </div>
                         </div>
@@ -3736,12 +4523,11 @@ export default function App() {
                         {loginError && (
                           <div
                             id="login-error-message"
-                            className="p-3 bg-rose-50 border border-rose-200 rounded-lg flex items-start space-x-2"
+                            className="p-3 bg-rose-500/10 border border-rose-500/25 rounded-[12px] flex items-start space-x-2"
                           >
-                            <span className="text-rose-600 text-md mt-0.5">❌</span>
                             <div>
                               <p className="text-rose-700 text-xs font-bold">Kata Laluan Salah</p>
-                              <p className="text-rose-600 text-xxs mt-0.5">
+                              <p className="text-rose-600 text-[11px] mt-0.5">
                                 Sila semak semula atau rujuk pendaftar kod sekolah.
                               </p>
                             </div>
@@ -3751,15 +4537,15 @@ export default function App() {
                         {usersList.length === 0 && (
                           <div
                             id="no-users-message"
-                            className="p-4 bg-amber-50 border border-amber-200 rounded-lg text-center"
+                            className="p-4 bg-amber-500/10 border border-amber-500/25 rounded-[14px] text-center"
                           >
                             <p className="text-amber-800 text-xs font-bold">Tiada Rekod Sekolah Berdaftar</p>
-                            <p className="text-amber-600 text-xxs mt-1 mb-3">
+                            <p className="text-amber-700 text-[11px] mt-1 mb-3">
                               Daftarkan profil sekolah baharu untuk mula.
                             </p>
                             <button
                               onClick={() => switchTab(1)}
-                              className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded text-xs font-bold transition-all"
+                              className="ios-press px-3.5 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-[10px] text-xs font-semibold cursor-pointer"
                             >
                               Daftar Sekolah Baru
                             </button>
@@ -3770,33 +4556,35 @@ export default function App() {
                           id="login-btn"
                           disabled={usersList.length === 0}
                           onClick={handleLogin}
-                          className="w-full bg-indigo-600 text-white font-semibold py-3 rounded-lg hover:bg-indigo-700 transition-all shadow-md shadow-indigo-100 flex items-center justify-center space-x-2 disabled:opacity-50"
+                          className="ios-press w-full bg-[#007AFF] hover:bg-[#0066dd] text-white font-semibold py-3 rounded-[14px] shadow-[0_8px_18px_-6px_rgba(0,122,255,0.45)] flex items-center justify-center space-x-2 disabled:opacity-50 cursor-pointer"
                         >
                           <span>Log Masuk</span>
                         </button>
                       </div>
                     ) : (
                       <div id="current-user-display" className="space-y-4">
-                        <div className="p-4 bg-emerald-50 border border-emerald-200/60 rounded-xl text-center space-y-2">
-                          <span className="text-4xl">🏫</span>
-                          <p className="text-xs text-slate-500 font-bold uppercase tracking-wider">
+                        <div className="p-5 bg-emerald-500/10 border border-emerald-500/20 rounded-[18px] text-center space-y-2">
+                          <div className="w-11 h-11 mx-auto rounded-[14px] bg-emerald-500/15 text-emerald-700 flex items-center justify-center">
+                            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16m14 0h2m-2 0h-5m-9 0H3m2 0h5M9 7h1m-1 4h1m4-4h1m-1 4h1m-5 10v-5a1 1 0 011-1h2a1 1 0 011 1v5m-4 0h4" />
+                            </svg>
+                          </div>
+                          <p className="text-[11px] text-slate-500 font-semibold uppercase tracking-wider">
                             Anda sedang mengakses profil
                           </p>
                           <p id="current-user" className="text-lg font-bold text-emerald-800 leading-tight uppercase">
                             {currentUser.name}
                           </p>
-                          <div className="pt-2">
-                            <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800">
-                              Aktif &amp; Selamat
-                            </span>
-                          </div>
+                          <p className="pt-1 text-xs font-semibold text-emerald-700">
+                            Aktif &amp; Selamat
+                          </p>
                         </div>
                         <button
                           id="logout-btn"
                           onClick={handleLogout}
-                          className="w-full bg-slate-200 text-slate-700 font-bold py-2.5 rounded-lg hover:bg-rose-50 hover:text-rose-700 hover:border-rose-200 border border-transparent transition-all"
+                          className="ios-press w-full bg-slate-200/80 text-slate-700 font-semibold py-2.5 rounded-[12px] hover:bg-rose-50 hover:text-rose-700 border border-transparent hover:border-rose-200 cursor-pointer"
                         >
-                          🔑 Log Keluar Dari Profil Sekolah
+                          Log Keluar Dari Profil Sekolah
                         </button>
                       </div>
                     )}
@@ -3809,11 +4597,11 @@ export default function App() {
             {currentTab === 3 && (
               <div
                 id="section-3"
-                className="tab-content bg-white rounded-2xl shadow-sm border border-slate-200/80 p-6 md:p-8 fade-in"
+                className="tab-content ios-glass-surface rounded-[24px] p-6 md:p-8 fade-in"
               >
                 <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 mb-6">
                   <div>
-                    <h3 className="text-xl font-bold text-slate-900">Pengurusan Guru Sekolah</h3>
+                    <h3 className="text-xl font-bold text-slate-900 tracking-tight">Pengurusan Guru Sekolah</h3>
                     <p className="text-slate-500 text-xs mt-0.5">
                       Daftar, ubah, atau padam rekod nama guru dan singkatan untuk sistem jadual.
                     </p>
@@ -3821,9 +4609,9 @@ export default function App() {
                   <button
                     id="add-teacher-btn"
                     onClick={() => openAddForm('teacher')}
-                    className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold rounded-lg shadow-sm flex items-center gap-1 transition-all"
+                    className="ios-press px-4 py-2.5 bg-[#007AFF] hover:bg-[#0066dd] text-white font-semibold text-sm rounded-[12px] shadow-[0_6px_16px_-4px_rgba(0,122,255,0.42)] flex items-center gap-1.5 cursor-pointer shrink-0"
                   >
-                    <span>➕ Tambah Rekod Guru</span>
+                    <span>+ Tambah Rekod Guru</span>
                   </button>
                 </div>
 
@@ -3831,17 +4619,17 @@ export default function App() {
                 {showTeacherForm && (
                   <div
                     id="add-teacher-form"
-                    className="mb-6 p-5 bg-slate-50 rounded-xl border border-slate-200 fade-in"
+                    className="mb-6 p-5 ios-glass-subpanel rounded-[18px] fade-in"
                   >
                     <h4
                       id="teacher-form-title"
-                      className="text-sm font-bold text-slate-800 uppercase tracking-wider mb-4"
+                      className="text-xs font-bold text-slate-700 uppercase tracking-wider mb-4"
                     >
                       {editingItem ? 'Ubah Data Guru' : 'Daftar Guru Baru'}
                     </h4>
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-4">
                       <div className="sm:col-span-2">
-                        <label className="block text-xs font-bold text-slate-600 uppercase tracking-wider mb-1.5">
+                        <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1.5">
                           Nama Penuh Guru
                         </label>
                         <input
@@ -3850,11 +4638,11 @@ export default function App() {
                           value={newTeacherName}
                           onChange={(e) => setNewTeacherName(e.target.value)}
                           placeholder="Contoh: AHMAD SHAH BIN ROSLI"
-                          className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:outline-none focus:border-indigo-500 transition-all uppercase text-sm"
+                          className="w-full px-3.5 py-2.5 bg-white/90 border border-slate-200/90 rounded-[12px] focus:outline-none focus:ring-4 focus:ring-[#007AFF]/15 focus:border-[#007AFF] transition-all uppercase text-sm text-slate-900"
                         />
                       </div>
                       <div>
-                        <label className="block text-xs font-bold text-slate-600 uppercase tracking-wider mb-1.5">
+                        <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1.5">
                           Singkatan / Kod Nama
                         </label>
                         <input
@@ -3863,12 +4651,12 @@ export default function App() {
                           value={newTeacherShortname}
                           onChange={(e) => setNewTeacherShortname(e.target.value)}
                           placeholder="Contoh: EN. AHMAD"
-                          className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:outline-none focus:border-indigo-500 transition-all uppercase text-sm"
+                          className="w-full px-3.5 py-2.5 bg-white/90 border border-slate-200/90 rounded-[12px] focus:outline-none focus:ring-4 focus:ring-[#007AFF]/15 focus:border-[#007AFF] transition-all uppercase text-sm text-slate-900"
                         />
                       </div>
                     </div>
                     <div className="mb-4 max-w-xs">
-                      <label className="block text-xs font-bold text-slate-600 uppercase tracking-wider mb-1.5">
+                      <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1.5">
                         Had Maksimum Waktu Mengajar Seminggu
                       </label>
                       <input
@@ -3878,7 +4666,7 @@ export default function App() {
                         onChange={(e) => setNewTeacherMaxHours(e.target.value)}
                         min="1"
                         max="100"
-                        className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:outline-none focus:border-indigo-500 transition-all text-sm"
+                        className="w-full px-3.5 py-2.5 bg-white/90 border border-slate-200/90 rounded-[12px] focus:outline-none focus:ring-4 focus:ring-[#007AFF]/15 focus:border-[#007AFF] transition-all text-sm font-mono-num tabular-nums text-slate-900"
                       />
                     </div>
                     <div className="flex space-x-2">
@@ -3886,14 +4674,14 @@ export default function App() {
                         id="save-teacher-btn"
                         disabled={savingTeacher}
                         onClick={saveTeacher}
-                        className="px-4 py-2 bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 font-semibold text-sm transition-all"
+                        className="ios-press px-4 py-2 bg-[#007AFF] hover:bg-[#0066dd] text-white rounded-[12px] font-semibold text-sm cursor-pointer disabled:opacity-60"
                       >
-                        💾 Simpan Data
+                        {savingTeacher ? 'Menyimpan...' : 'Simpan Data'}
                       </button>
                       <button
                         id="cancel-teacher-btn"
                         onClick={() => hideForm('teacher')}
-                        className="px-4 py-2 bg-slate-200 text-slate-700 rounded-lg hover:bg-slate-300 font-semibold text-sm transition-all"
+                        className="ios-press px-4 py-2 bg-slate-200/80 text-slate-700 rounded-[12px] hover:bg-slate-200 font-semibold text-sm cursor-pointer"
                       >
                         Batal
                       </button>
@@ -3902,35 +4690,36 @@ export default function App() {
                 )}
 
                 {/* Interactive Search Filter */}
-                <div className="mb-4">
+                <div className="mb-4 relative max-w-md">
+                  <svg className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
+                  </svg>
                   <input
                     type="text"
                     id="teacher-search"
                     value={teacherSearch}
                     onChange={(e) => setTeacherSearch(e.target.value)}
-                    placeholder="🔍 Cari Guru melalui nama..."
-                    className="w-full max-w-md px-4 py-2 border border-slate-300 rounded-lg text-sm focus:outline-none focus:border-indigo-500"
+                    placeholder="Cari guru melalui nama..."
+                    className="w-full pl-10 pr-4 py-2.5 bg-white/85 border border-slate-200/90 rounded-[12px] text-sm focus:outline-none focus:ring-4 focus:ring-[#007AFF]/15 focus:border-[#007AFF] transition-all"
                   />
                 </div>
 
                 {/* Teachers List Row / Table Mode */}
                 <div id="teachers-list" className="w-full">
                   {!currentUser ? (
-                    <div className="text-center py-12 text-slate-400 bg-slate-50 border border-dashed border-slate-200 rounded-2xl">
-                      <span className="text-4xl block mb-2">🔒</span>
-                      <p className="text-sm font-semibold">Sila log masuk untuk melihat rekod maklumat.</p>
+                    <div className="text-center py-12 text-slate-400 ios-glass-subpanel rounded-[18px]">
+                      <p className="text-sm font-semibold text-slate-600">Sila log masuk untuk melihat rekod maklumat.</p>
                     </div>
                   ) : filteredTeachers.length === 0 ? (
-                    <div className="text-center py-12 text-slate-400 bg-slate-50 border border-dashed border-slate-200 rounded-2xl">
-                      <span className="text-3xl block mb-2">📂</span>
-                      <p className="text-sm font-semibold">Tiada sebarang data disimpan setakat ini.</p>
+                    <div className="text-center py-12 text-slate-400 ios-glass-subpanel rounded-[18px]">
+                      <p className="text-sm font-semibold text-slate-600">Tiada sebarang data disimpan setakat ini.</p>
                       <p className="text-xs mt-1">Sila tambah rekod baru menggunakan butang di atas.</p>
                     </div>
                   ) : (
-                    <div className="overflow-x-auto border border-slate-200/80 rounded-xl shadow-xs bg-white">
+                    <div className="overflow-x-auto border border-slate-200/75 rounded-[18px] bg-white/75 backdrop-blur-md">
                       <table className="w-full text-left border-collapse">
                         <thead>
-                          <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 text-xs font-bold uppercase tracking-wider">
+                          <tr className="bg-slate-50/80 border-b border-slate-200/80 text-slate-500 text-[11px] font-bold uppercase tracking-wider">
                             <th className="py-3.5 px-4 w-16 text-center">Bil.</th>
                             <th className="py-3.5 px-4">Nama Penuh Guru</th>
                             <th className="py-3.5 px-4">Singkatan / Kod Nama</th>
@@ -3938,48 +4727,43 @@ export default function App() {
                             <th className="py-3.5 px-4 text-right w-44">Tindakan</th>
                           </tr>
                         </thead>
-                        <tbody className="divide-y divide-slate-100 text-sm">
+                        <tbody className="divide-y divide-slate-200/60 text-sm">
                           {filteredTeachers.map((item, index) => (
                             <tr
                               key={item.id}
-                              className="hover:bg-indigo-50/40 transition-colors duration-150"
+                              className="hover:bg-[#007AFF]/[0.04] transition-colors duration-150"
                             >
-                              <td className="py-3 px-4 text-center">
-                                <span className="inline-flex items-center justify-center w-6 h-6 rounded-full bg-indigo-50 text-indigo-700 font-bold text-xxs">
-                                  #{index + 1}
+                              <td className="py-3 px-4 text-center font-mono-num tabular-nums text-xs font-semibold text-slate-500">
+                                {index + 1}
+                              </td>
+                              <td className="py-3 px-4">
+                                <span className="font-bold text-slate-900 uppercase tracking-tight">
+                                  {item.name}
                                 </span>
                               </td>
                               <td className="py-3 px-4">
-                                <div className="flex items-center gap-2.5">
-                                  <span className="text-base shrink-0">👨‍🏫</span>
-                                  <span className="font-bold text-slate-800 uppercase tracking-tight">
-                                    {item.name}
-                                  </span>
-                                </div>
-                              </td>
-                              <td className="py-3 px-4">
-                                <span className="inline-flex items-center px-2.5 py-1 rounded-md bg-indigo-50 text-indigo-700 font-bold text-xs uppercase">
+                                <span className="font-semibold text-xs text-[#007AFF] uppercase">
                                   {item.subject || '-'}
                                 </span>
                               </td>
                               <td className="py-3 px-4 text-center">
-                                <span className="inline-flex items-center gap-1 text-xs font-semibold text-slate-600 bg-slate-100 px-2.5 py-1 rounded-md">
-                                  ⚡ <strong className="text-slate-800">{item.maxHours || 30}</strong> waktu
+                                <span className="text-xs font-medium text-slate-600 font-mono-num tabular-nums">
+                                  <strong className="text-slate-900">{item.maxHours || 30}</strong> waktu
                                 </span>
                               </td>
                               <td className="py-3 px-4 text-right">
-                                <div className="inline-flex items-center justify-end gap-2">
+                                <div className="inline-flex items-center justify-end gap-1.5">
                                   <button
                                     onClick={() => editItem('teachers', item.id)}
-                                    className="px-3 py-1.5 bg-slate-50 hover:bg-indigo-50 text-slate-600 hover:text-indigo-600 border border-slate-200/80 rounded-lg font-bold text-xs transition flex items-center gap-1"
+                                    className="ios-press px-3 py-1.5 bg-white/90 hover:bg-[#007AFF]/10 text-slate-700 hover:text-[#0066dd] border border-slate-200/80 rounded-[10px] font-semibold text-xs cursor-pointer"
                                   >
-                                    ✏️ Edit
+                                    Edit
                                   </button>
                                   <button
                                     onClick={() => confirmDeleteItem(item.id, item.name || '')}
-                                    className="px-3 py-1.5 bg-red-50 hover:bg-red-100 text-red-600 rounded-lg font-bold text-xs transition flex items-center gap-1"
+                                    className="ios-press px-3 py-1.5 bg-rose-50/90 hover:bg-rose-100 text-rose-600 rounded-[10px] font-semibold text-xs cursor-pointer"
                                   >
-                                    🗑️ Padam
+                                    Padam
                                   </button>
                                 </div>
                               </td>
@@ -3997,21 +4781,21 @@ export default function App() {
             {currentTab === 4 && (
               <div
                 id="section-4"
-                className="tab-content bg-white rounded-2xl shadow-sm border border-slate-200/80 p-6 md:p-8 fade-in"
+                className="tab-content ios-glass-surface rounded-[24px] p-6 md:p-8 fade-in"
               >
                 <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 mb-6">
                   <div>
-                    <h3 className="text-xl font-bold text-slate-900">Pengurusan Kelas</h3>
+                    <h3 className="text-xl font-bold text-slate-900 tracking-tight">Pengurusan Kelas</h3>
                     <p className="text-slate-500 text-xs mt-0.5">
-                      Daftarkan kelas-kelas di sekolah dan tetapkan Guru Kelas mereka.
+                      Daftarkan kelas-kelas di sekolah dan tetapkan Guru Kelas serta Guru Penolong.
                     </p>
                   </div>
                   <button
                     id="add-class-btn"
                     onClick={() => openAddForm('class')}
-                    className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold rounded-lg shadow-sm flex items-center gap-1 transition-all"
+                    className="ios-press px-4 py-2.5 bg-[#007AFF] hover:bg-[#0066dd] text-white font-semibold text-sm rounded-[12px] shadow-[0_6px_16px_-4px_rgba(0,122,255,0.42)] flex items-center gap-1.5 cursor-pointer shrink-0"
                   >
-                    <span>➕ Tambah Rekod Kelas</span>
+                    <span>+ Tambah Rekod Kelas</span>
                   </button>
                 </div>
 
@@ -4019,17 +4803,17 @@ export default function App() {
                 {showClassForm && (
                   <div
                     id="add-class-form"
-                    className="mb-6 p-5 bg-slate-50 rounded-xl border border-slate-200 fade-in"
+                    className="mb-6 p-5 ios-glass-subpanel rounded-[18px] fade-in"
                   >
                     <h4
                       id="class-form-title"
-                      className="text-sm font-bold text-slate-800 uppercase tracking-wider mb-4"
+                      className="text-xs font-bold text-slate-700 uppercase tracking-wider mb-4"
                     >
                       {editingItem ? 'Ubah Data Kelas' : 'Daftar Kelas Baru'}
                     </h4>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 mb-4">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 mb-4">
                       <div>
-                        <label className="block text-xs font-bold text-slate-600 uppercase tracking-wider mb-1.5">
+                        <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1.5">
                           Tahun
                         </label>
                         <select
@@ -4040,7 +4824,7 @@ export default function App() {
                             setNewClassYear(selectedYear);
                             setNewClassLevel(resolveTahapFromTahun(selectedYear));
                           }}
-                          className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white focus:outline-none focus:border-indigo-500 text-sm"
+                          className="w-full px-3.5 py-2.5 border border-slate-200/90 rounded-[12px] bg-white/90 focus:outline-none focus:ring-4 focus:ring-[#007AFF]/15 focus:border-[#007AFF] text-sm text-slate-900"
                         >
                           <option value="Tahun 1">Tahun 1</option>
                           <option value="Tahun 2">Tahun 2</option>
@@ -4051,14 +4835,14 @@ export default function App() {
                         </select>
                       </div>
                       <div>
-                        <label className="block text-xs font-bold text-slate-600 uppercase tracking-wider mb-1.5">
+                        <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1.5">
                           Tahap
                         </label>
                         <select
                           id="new-class-level"
                           value={newClassLevel}
                           onChange={(e) => setNewClassLevel(e.target.value)}
-                          className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white focus:outline-none focus:border-indigo-500 text-sm"
+                          className="w-full px-3.5 py-2.5 border border-slate-200/90 rounded-[12px] bg-white/90 focus:outline-none focus:ring-4 focus:ring-[#007AFF]/15 focus:border-[#007AFF] text-sm text-slate-900"
                         >
                           <option value="Tahap 1">Tahap 1</option>
                           <option value="Tahap 2">Tahap 2</option>
@@ -4066,7 +4850,7 @@ export default function App() {
                         </select>
                       </div>
                       <div>
-                        <label className="block text-xs font-bold text-slate-600 uppercase tracking-wider mb-1.5">
+                        <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1.5">
                           Nama Kelas
                         </label>
                         <input
@@ -4075,11 +4859,11 @@ export default function App() {
                           value={newClassName}
                           onChange={(e) => setNewClassName(e.target.value)}
                           placeholder="Contoh: 1 CERDIK"
-                          className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:outline-none focus:border-indigo-500 transition-all uppercase text-sm"
+                          className="w-full px-3.5 py-2.5 bg-white/90 border border-slate-200/90 rounded-[12px] focus:outline-none focus:ring-4 focus:ring-[#007AFF]/15 focus:border-[#007AFF] transition-all uppercase text-sm text-slate-900"
                         />
                       </div>
                       <div>
-                        <label className="block text-xs font-bold text-slate-600 uppercase tracking-wider mb-1.5">
+                        <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1.5">
                           Nama Kelas (Short)
                         </label>
                         <input
@@ -4088,18 +4872,18 @@ export default function App() {
                           value={newClassShortname}
                           onChange={(e) => setNewClassShortname(e.target.value)}
                           placeholder="Contoh: 1C"
-                          className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:outline-none focus:border-indigo-500 transition-all uppercase text-sm"
+                          className="w-full px-3.5 py-2.5 bg-white/90 border border-slate-200/90 rounded-[12px] focus:outline-none focus:ring-4 focus:ring-[#007AFF]/15 focus:border-[#007AFF] transition-all uppercase text-sm text-slate-900"
                         />
                       </div>
                       <div>
-                        <label className="block text-xs font-bold text-slate-600 uppercase tracking-wider mb-1.5">
+                        <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1.5">
                           Guru Kelas
                         </label>
                         <select
                           id="new-class-teacher"
                           value={newClassTeacher}
                           onChange={(e) => setNewClassTeacher(e.target.value)}
-                          className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white focus:outline-none focus:border-indigo-500 text-sm"
+                          className="w-full px-3.5 py-2.5 border border-slate-200/90 rounded-[12px] bg-white/90 focus:outline-none focus:ring-4 focus:ring-[#007AFF]/15 focus:border-[#007AFF] text-sm text-slate-900"
                         >
                           <option value="">-- Sila Pilih --</option>
                           {schoolTeachers.map((teacher) => {
@@ -4118,20 +4902,47 @@ export default function App() {
                           })}
                         </select>
                       </div>
+                      <div>
+                        <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1.5">
+                          Guru Penolong
+                        </label>
+                        <select
+                          id="new-class-assistant-teacher"
+                          value={newClassAssistantTeacher}
+                          onChange={(e) => setNewClassAssistantTeacher(e.target.value)}
+                          className="w-full px-3.5 py-2.5 border border-slate-200/90 rounded-[12px] bg-white/90 focus:outline-none focus:ring-4 focus:ring-[#007AFF]/15 focus:border-[#007AFF] text-sm text-slate-900"
+                        >
+                          <option value="">-- Sila Pilih --</option>
+                          {schoolTeachers.map((teacher) => {
+                            const isAlreadyAssistantTeacher = allData.some(
+                              (c) =>
+                                c.type === 'class' &&
+                                c.teacher_id === teacher.id &&
+                                (!editingItem || c.id !== editingItem.id)
+                            );
+                            return (
+                              <option key={teacher.id} value={teacher.id}>
+                                {teacher.name}
+                                {isAlreadyAssistantTeacher ? ' ⚠️ (Sudah menjadi guru penolong)' : ''}
+                              </option>
+                            );
+                          })}
+                        </select>
+                      </div>
                     </div>
                     <div className="flex space-x-2">
                       <button
                         id="save-class-btn"
                         disabled={savingClass}
                         onClick={saveClass}
-                        className="px-4 py-2 bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 font-semibold text-sm transition-all"
+                        className="ios-press px-4 py-2 bg-[#007AFF] hover:bg-[#0066dd] text-white rounded-[12px] font-semibold text-sm cursor-pointer disabled:opacity-60"
                       >
-                        💾 Simpan Data
+                        {savingClass ? 'Menyimpan...' : 'Simpan Data'}
                       </button>
                       <button
                         id="cancel-class-btn"
                         onClick={() => hideForm('class')}
-                        className="px-4 py-2 bg-slate-200 text-slate-700 rounded-lg hover:bg-slate-300 font-semibold text-sm transition-all"
+                        className="ios-press px-4 py-2 bg-slate-200/80 text-slate-700 rounded-[12px] hover:bg-slate-200 font-semibold text-sm cursor-pointer"
                       >
                         Batal
                       </button>
@@ -4142,96 +4953,104 @@ export default function App() {
                 {/* Classes List Row / Table Mode */}
                 <div id="classes-list" className="w-full">
                   {!currentUser ? (
-                    <div className="text-center py-12 text-slate-400 bg-slate-50 border border-dashed border-slate-200 rounded-2xl">
-                      <span className="text-4xl block mb-2">🔒</span>
-                      <p className="text-sm font-semibold">Sila log masuk untuk melihat rekod maklumat.</p>
+                    <div className="text-center py-12 text-slate-400 ios-glass-subpanel rounded-[18px]">
+                      <p className="text-sm font-semibold text-slate-600">Sila log masuk untuk melihat rekod maklumat.</p>
                     </div>
                   ) : schoolClasses.length === 0 ? (
-                    <div className="text-center py-12 text-slate-400 bg-slate-50 border border-dashed border-slate-200 rounded-2xl">
-                      <span className="text-3xl block mb-2">📂</span>
-                      <p className="text-sm font-semibold">Tiada sebarang data disimpan setakat ini.</p>
+                    <div className="text-center py-12 text-slate-400 ios-glass-subpanel rounded-[18px]">
+                      <p className="text-sm font-semibold text-slate-600">Tiada sebarang data disimpan setakat ini.</p>
                       <p className="text-xs mt-1">Sila tambah rekod baru menggunakan butang di atas.</p>
                     </div>
                   ) : (
-                    <div className="overflow-x-auto border border-slate-200/80 rounded-xl shadow-xs bg-white">
+                    <div className="overflow-x-auto border border-slate-200/75 rounded-[18px] bg-white/75 backdrop-blur-md">
                       <table className="w-full text-left border-collapse">
                         <thead>
-                          <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 text-xs font-bold uppercase tracking-wider">
+                          <tr className="bg-slate-50/80 border-b border-slate-200/80 text-slate-500 text-[11px] font-bold uppercase tracking-wider">
                             <th className="py-3.5 px-4 w-16 text-center">Bil.</th>
                             <th className="py-3.5 px-4">Tahun</th>
                             <th className="py-3.5 px-4">Tahap</th>
                             <th className="py-3.5 px-4">Nama Kelas</th>
-                            <th className="py-3.5 px-4">Nama Kelas (Short)</th>
+                            <th className="py-3.5 px-4">Short</th>
                             <th className="py-3.5 px-4">Guru Kelas</th>
+                            <th className="py-3.5 px-4">Guru Penolong</th>
                             <th className="py-3.5 px-4 text-right w-44">Tindakan</th>
                           </tr>
                         </thead>
-                        <tbody className="divide-y divide-slate-100 text-sm">
+                        <tbody className="divide-y divide-slate-200/60 text-sm">
                           {schoolClasses.map((item, index) => {
                             let teacherName = 'Tiada Guru Kelas';
                             if (item.role) {
                               const teacher = allData.find((t) => t.id === item.role);
                               if (teacher && teacher.name) teacherName = teacher.name;
                             }
-                            const levelBadgeColor =
+                            let assistantTeacherName = '-';
+                            if (item.teacher_id) {
+                              const assistantTeacher = allData.find((t) => t.id === item.teacher_id);
+                              if (assistantTeacher && assistantTeacher.name) {
+                                assistantTeacherName = assistantTeacher.name;
+                              }
+                            }
+                            const levelTextColor =
                               item.level === 'Tahap 1'
-                                ? 'bg-blue-100 text-blue-800'
+                                ? 'text-[#007AFF]'
                                 : item.level === 'Tahap 3'
-                                ? 'bg-purple-100 text-purple-800'
-                                : 'bg-emerald-100 text-emerald-800';
+                                ? 'text-[#5856D6]'
+                                : 'text-emerald-700';
                             return (
                               <tr
                                 key={item.id}
-                                className="hover:bg-indigo-50/40 transition-colors duration-150"
+                                className="hover:bg-[#007AFF]/[0.04] transition-colors duration-150"
                               >
-                                <td className="py-3 px-4 text-center">
-                                  <span className="inline-flex items-center justify-center w-6 h-6 rounded-full bg-indigo-50 text-indigo-700 font-bold text-xxs">
-                                    #{index + 1}
-                                  </span>
+                                <td className="py-3 px-4 text-center font-mono-num tabular-nums text-xs font-semibold text-slate-500">
+                                  {index + 1}
                                 </td>
                                 <td className="py-3 px-4">
-                                  <span className="inline-block px-2.5 py-1 text-xs font-bold bg-indigo-50 text-indigo-700 rounded-md">
+                                  <span className="text-xs font-semibold text-slate-700">
                                     {item.class_id || '-'}
                                   </span>
                                 </td>
                                 <td className="py-3 px-4">
-                                  <span
-                                    className={`inline-block px-2.5 py-1 text-xs font-bold ${levelBadgeColor} rounded-md`}
-                                  >
+                                  <span className={`text-xs font-bold ${levelTextColor}`}>
                                     {item.level || 'Tahap 1'}
                                   </span>
                                 </td>
                                 <td className="py-3 px-4">
-                                  <div className="flex items-center gap-2">
-                                    <span className="text-base shrink-0">🎒</span>
-                                    <span className="font-bold text-slate-800 uppercase tracking-tight">
-                                      {item.name}
-                                    </span>
-                                  </div>
+                                  <span className="font-bold text-slate-900 uppercase tracking-tight">
+                                    {item.name}
+                                  </span>
                                 </td>
                                 <td className="py-3 px-4">
-                                  <span className="inline-flex items-center px-2.5 py-1 rounded-md bg-slate-100 text-slate-700 font-bold text-xs uppercase">
+                                  <span className="font-mono-num text-xs font-bold text-slate-600 uppercase">
                                     {item.subject || '-'}
                                   </span>
                                 </td>
                                 <td className="py-3 px-4">
-                                  <span className="text-xs font-bold text-indigo-600 uppercase">
-                                    👩‍🏫 {teacherName}
+                                  <span className="text-xs font-semibold text-[#007AFF] uppercase">
+                                    {teacherName}
+                                  </span>
+                                </td>
+                                <td className="py-3 px-4">
+                                  <span
+                                    className={`text-xs font-semibold uppercase ${
+                                      assistantTeacherName === '-' ? 'text-slate-400' : 'text-emerald-700'
+                                    }`}
+                                  >
+                                    {assistantTeacherName}
                                   </span>
                                 </td>
                                 <td className="py-3 px-4 text-right">
-                                  <div className="inline-flex items-center justify-end gap-2">
+                                  <div className="inline-flex items-center justify-end gap-1.5">
                                     <button
                                       onClick={() => editItem('classes', item.id)}
-                                      className="px-3 py-1.5 bg-slate-50 hover:bg-indigo-50 text-slate-600 hover:text-indigo-600 border border-slate-200/80 rounded-lg font-bold text-xs transition flex items-center gap-1"
+                                      className="ios-press px-3 py-1.5 bg-white/90 hover:bg-[#007AFF]/10 text-slate-700 hover:text-[#0066dd] border border-slate-200/80 rounded-[10px] font-semibold text-xs cursor-pointer"
                                     >
-                                      ✏️ Edit
+                                      Edit
                                     </button>
                                     <button
                                       onClick={() => confirmDeleteItem(item.id, item.name || '')}
-                                      className="px-3 py-1.5 bg-red-50 hover:bg-red-100 text-red-600 rounded-lg font-bold text-xs transition flex items-center gap-1"
+                                      className="ios-press px-3 py-1.5 bg-rose-50/90 hover:bg-rose-100 text-rose-600 rounded-[10px] font-semibold text-xs cursor-pointer"
                                     >
-                                      🗑️ Padam
+                                      Padam
                                     </button>
                                   </div>
                                 </td>
@@ -4250,11 +5069,11 @@ export default function App() {
             {currentTab === 5 && (
               <div
                 id="section-5"
-                className="tab-content bg-white rounded-2xl shadow-sm border border-slate-200/80 p-6 md:p-8 fade-in"
+                className="tab-content ios-glass-surface rounded-[24px] p-6 md:p-8 fade-in"
               >
                 <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 mb-6">
                   <div>
-                    <h3 className="text-xl font-bold text-slate-900">Pengurusan Mata Pelajaran</h3>
+                    <h3 className="text-xl font-bold text-slate-900 tracking-tight">Pengurusan Mata Pelajaran</h3>
                     <p className="text-slate-500 text-xs mt-0.5">
                       Urus senarai mata pelajaran dan tetapkan peruntukan masa waktu (periods) seminggu mengikut tahap.
                     </p>
@@ -4262,9 +5081,9 @@ export default function App() {
                   <button
                     id="add-subject-btn"
                     onClick={() => openAddForm('subject')}
-                    className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold rounded-lg shadow-sm flex items-center gap-1 transition-all"
+                    className="ios-press px-4 py-2.5 bg-[#007AFF] hover:bg-[#0066dd] text-white font-semibold text-sm rounded-[12px] shadow-[0_6px_16px_-4px_rgba(0,122,255,0.42)] flex items-center gap-1.5 cursor-pointer shrink-0"
                   >
-                    <span>➕ Tambah Mata Pelajaran</span>
+                    <span>+ Tambah Mata Pelajaran</span>
                   </button>
                 </div>
 
@@ -4272,17 +5091,17 @@ export default function App() {
                 {showSubjectForm && (
                   <div
                     id="add-subject-form"
-                    className="mb-6 p-5 bg-slate-50 rounded-xl border border-slate-200 fade-in"
+                    className="mb-6 p-5 ios-glass-subpanel rounded-[18px] fade-in"
                   >
                     <h4
                       id="subject-form-title"
-                      className="text-sm font-bold text-slate-800 uppercase tracking-wider mb-4"
+                      className="text-xs font-bold text-slate-700 uppercase tracking-wider mb-4"
                     >
                       {editingItem ? 'Ubah Data Mata Pelajaran' : 'Daftar Mata Pelajaran Baru'}
                     </h4>
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 mb-4">
                       <div>
-                        <label className="block text-xs font-bold text-slate-600 uppercase tracking-wider mb-1.5">
+                        <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1.5">
                           Nama Subjek
                         </label>
                         <input
@@ -4291,11 +5110,11 @@ export default function App() {
                           value={newSubjectName}
                           onChange={(e) => setNewSubjectName(e.target.value)}
                           placeholder="Contoh: MATEMATIK"
-                          className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:outline-none focus:border-indigo-500 transition-all uppercase text-sm"
+                          className="w-full px-3.5 py-2.5 bg-white/90 border border-slate-200/90 rounded-[12px] focus:outline-none focus:ring-4 focus:ring-[#007AFF]/15 focus:border-[#007AFF] transition-all uppercase text-sm text-slate-900"
                         />
                       </div>
                       <div>
-                        <label className="block text-xs font-bold text-slate-600 uppercase tracking-wider mb-1.5">
+                        <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1.5">
                           Short (Subjek)
                         </label>
                         <input
@@ -4304,11 +5123,11 @@ export default function App() {
                           value={newSubjectShortname}
                           onChange={(e) => setNewSubjectShortname(e.target.value)}
                           placeholder="Contoh: MT"
-                          className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:outline-none focus:border-indigo-500 transition-all uppercase text-sm"
+                          className="w-full px-3.5 py-2.5 bg-white/90 border border-slate-200/90 rounded-[12px] focus:outline-none focus:ring-4 focus:ring-[#007AFF]/15 focus:border-[#007AFF] transition-all uppercase text-sm text-slate-900"
                         />
                       </div>
                       <div>
-                        <label className="block text-xs font-bold text-slate-600 uppercase tracking-wider mb-1.5">
+                        <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1.5">
                           Bil. Waktu Tahap 1
                         </label>
                         <input
@@ -4319,11 +5138,11 @@ export default function App() {
                           placeholder="Bilangan waktu"
                           min="1"
                           max="20"
-                          className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:outline-none focus:border-indigo-500 transition-all text-sm"
+                          className="w-full px-3.5 py-2.5 bg-white/90 border border-slate-200/90 rounded-[12px] focus:outline-none focus:ring-4 focus:ring-[#007AFF]/15 focus:border-[#007AFF] transition-all text-sm font-mono-num tabular-nums text-slate-900"
                         />
                       </div>
                       <div>
-                        <label className="block text-xs font-bold text-slate-600 uppercase tracking-wider mb-1.5">
+                        <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1.5">
                           Bil. Waktu Tahap 2
                         </label>
                         <input
@@ -4334,11 +5153,11 @@ export default function App() {
                           placeholder="Bilangan waktu"
                           min="1"
                           max="20"
-                          className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:outline-none focus:border-indigo-500 transition-all text-sm"
+                          className="w-full px-3.5 py-2.5 bg-white/90 border border-slate-200/90 rounded-[12px] focus:outline-none focus:ring-4 focus:ring-[#007AFF]/15 focus:border-[#007AFF] transition-all text-sm font-mono-num tabular-nums text-slate-900"
                         />
                       </div>
                       <div>
-                        <label className="block text-xs font-bold text-slate-600 uppercase tracking-wider mb-1.5">
+                        <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1.5">
                           Bil. Waktu Tahap 3
                         </label>
                         <input
@@ -4349,7 +5168,7 @@ export default function App() {
                           placeholder="Bilangan waktu"
                           min="1"
                           max="20"
-                          className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:outline-none focus:border-indigo-500 transition-all text-sm"
+                          className="w-full px-3.5 py-2.5 bg-white/90 border border-slate-200/90 rounded-[12px] focus:outline-none focus:ring-4 focus:ring-[#007AFF]/15 focus:border-[#007AFF] transition-all text-sm font-mono-num tabular-nums text-slate-900"
                         />
                       </div>
                     </div>
@@ -4358,14 +5177,14 @@ export default function App() {
                         id="save-subject-btn"
                         disabled={savingSubject}
                         onClick={saveSubject}
-                        className="px-4 py-2 bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 font-semibold text-sm transition-all"
+                        className="ios-press px-4 py-2 bg-[#007AFF] hover:bg-[#0066dd] text-white rounded-[12px] font-semibold text-sm cursor-pointer disabled:opacity-60"
                       >
-                        💾 Simpan Data
+                        {savingSubject ? 'Menyimpan...' : 'Simpan Data'}
                       </button>
                       <button
                         id="cancel-subject-btn"
                         onClick={() => hideForm('subject')}
-                        className="px-4 py-2 bg-slate-200 text-slate-700 rounded-lg hover:bg-slate-300 font-semibold text-sm transition-all"
+                        className="ios-press px-4 py-2 bg-slate-200/80 text-slate-700 rounded-[12px] hover:bg-slate-200 font-semibold text-sm cursor-pointer"
                       >
                         Batal
                       </button>
@@ -4376,82 +5195,69 @@ export default function App() {
                 {/* Subjects List Row / Table Mode */}
                 <div id="subjects-list" className="w-full">
                   {!currentUser ? (
-                    <div className="text-center py-12 text-slate-400 bg-slate-50 border border-dashed border-slate-200 rounded-2xl">
-                      <span className="text-4xl block mb-2">🔒</span>
-                      <p className="text-sm font-semibold">Sila log masuk untuk melihat rekod maklumat.</p>
+                    <div className="text-center py-12 text-slate-400 ios-glass-subpanel rounded-[18px]">
+                      <p className="text-sm font-semibold text-slate-600">Sila log masuk untuk melihat rekod maklumat.</p>
                     </div>
                   ) : schoolSubjects.length === 0 ? (
-                    <div className="text-center py-12 text-slate-400 bg-slate-50 border border-dashed border-slate-200 rounded-2xl">
-                      <span className="text-3xl block mb-2">📂</span>
-                      <p className="text-sm font-semibold">Tiada sebarang data disimpan setakat ini.</p>
+                    <div className="text-center py-12 text-slate-400 ios-glass-subpanel rounded-[18px]">
+                      <p className="text-sm font-semibold text-slate-600">Tiada sebarang data disimpan setakat ini.</p>
                       <p className="text-xs mt-1">Sila tambah rekod baru menggunakan butang di atas.</p>
                     </div>
                   ) : (
-                    <div className="overflow-x-auto border border-slate-200/80 rounded-xl shadow-xs bg-white">
+                    <div className="overflow-x-auto border border-slate-200/75 rounded-[18px] bg-white/75 backdrop-blur-md">
                       <table className="w-full text-left border-collapse">
                         <thead>
-                          <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 text-xs font-bold uppercase tracking-wider">
+                          <tr className="bg-slate-50/80 border-b border-slate-200/80 text-slate-500 text-[11px] font-bold uppercase tracking-wider">
                             <th className="py-3.5 px-4 w-16 text-center">Bil.</th>
                             <th className="py-3.5 px-4">Nama Subjek</th>
                             <th className="py-3.5 px-4">Short (Subjek)</th>
-                            <th className="py-3.5 px-4 text-center">Bil. Waktu Tahap 1</th>
-                            <th className="py-3.5 px-4 text-center">Bil. Waktu Tahap 2</th>
-                            <th className="py-3.5 px-4 text-center">Bil. Waktu Tahap 3</th>
+                            <th className="py-3.5 px-4 text-center">Waktu Tahap 1</th>
+                            <th className="py-3.5 px-4 text-center">Waktu Tahap 2</th>
+                            <th className="py-3.5 px-4 text-center">Waktu Tahap 3</th>
                             <th className="py-3.5 px-4 text-right w-44">Tindakan</th>
                           </tr>
                         </thead>
-                        <tbody className="divide-y divide-slate-100 text-sm">
+                        <tbody className="divide-y divide-slate-200/60 text-sm">
                           {schoolSubjects.map((item, index) => (
                             <tr
                               key={item.id}
-                              className="hover:bg-indigo-50/40 transition-colors duration-150"
+                              className="hover:bg-[#007AFF]/[0.04] transition-colors duration-150"
                             >
-                              <td className="py-3 px-4 text-center">
-                                <span className="inline-flex items-center justify-center w-6 h-6 rounded-full bg-indigo-50 text-indigo-700 font-bold text-xxs">
-                                  #{index + 1}
+                              <td className="py-3 px-4 text-center font-mono-num tabular-nums text-xs font-semibold text-slate-500">
+                                {index + 1}
+                              </td>
+                              <td className="py-3 px-4">
+                                <span className="font-bold text-slate-900 uppercase tracking-tight">
+                                  {item.name}
                                 </span>
                               </td>
                               <td className="py-3 px-4">
-                                <div className="flex items-center gap-2">
-                                  <span className="text-base shrink-0">📚</span>
-                                  <span className="font-bold text-slate-800 uppercase tracking-tight">
-                                    {item.name}
-                                  </span>
-                                </div>
-                              </td>
-                              <td className="py-3 px-4">
-                                <span className="inline-flex items-center px-2.5 py-1 rounded-md bg-indigo-50 text-indigo-700 font-bold text-xs uppercase">
+                                <span className="font-mono-num text-xs font-bold text-[#007AFF] uppercase">
                                   {item.class_id || '-'}
                                 </span>
                               </td>
-                              <td className="py-3 px-4 text-center">
-                                <span className="inline-flex items-center gap-1 text-xs font-semibold text-blue-700 bg-blue-50 px-2.5 py-1 rounded-md">
-                                  ⏰ <strong>{item.role || '0'}</strong> waktu
-                                </span>
+                              <td className="py-3 px-4 text-center font-mono-num tabular-nums text-xs font-semibold text-[#007AFF]">
+                                {item.role || '0'} <span className="text-slate-400 font-normal">wkt</span>
                               </td>
-                              <td className="py-3 px-4 text-center">
-                                <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 bg-emerald-50 px-2.5 py-1 rounded-md">
-                                  ⏰ <strong>{item.subject || '0'}</strong> waktu
-                                </span>
+                              <td className="py-3 px-4 text-center font-mono-num tabular-nums text-xs font-semibold text-emerald-700">
+                                {item.subject || '0'} <span className="text-slate-400 font-normal">wkt</span>
                               </td>
-                              <td className="py-3 px-4 text-center">
-                                <span className="inline-flex items-center gap-1 text-xs font-semibold text-purple-700 bg-purple-50 px-2.5 py-1 rounded-md">
-                                  ⏰ <strong>{item.subject_id || '0'}</strong> waktu
-                                </span>
+                              <td className="py-3 px-4 text-center font-mono-num tabular-nums text-xs font-semibold text-[#5856D6]">
+                                {item.subject_id || '0'} <span className="text-slate-400 font-normal">wkt</span>
                               </td>
                               <td className="py-3 px-4 text-right">
-                                <div className="inline-flex items-center justify-end gap-2">
+                                <div className="inline-flex items-center justify-end gap-1.5">
                                   <button
                                     onClick={() => editItem('subjects', item.id)}
-                                    className="px-3 py-1.5 bg-slate-50 hover:bg-indigo-50 text-slate-600 hover:text-indigo-600 border border-slate-200/80 rounded-lg font-bold text-xs transition flex items-center gap-1"
+                                    className="ios-press px-3 py-1.5 bg-white/90 hover:bg-[#007AFF]/10 text-slate-700 hover:text-[#0066dd] border border-slate-200/80 rounded-[10px] font-semibold text-xs cursor-pointer"
                                   >
-                                    ✏️ Edit
+                                    Edit
                                   </button>
                                   <button
                                     onClick={() => confirmDeleteItem(item.id, item.name || '')}
-                                    className="px-3 py-1.5 bg-red-50 hover:bg-red-100 text-red-600 rounded-lg font-bold text-xs transition flex items-center gap-1"
+                                    className="ios-press px-3 py-1.5 bg-rose-50/90 hover:bg-rose-100 text-rose-600 rounded-[10px] font-semibold text-xs cursor-pointer"
                                   >
-                                    🗑️ Padam
+                                    Padam
                                   </button>
                                 </div>
                               </td>
@@ -4469,11 +5275,11 @@ export default function App() {
             {currentTab === 10 && (
               <div
                 id="section-10"
-                className="tab-content bg-white rounded-2xl shadow-sm border border-slate-200/80 p-6 md:p-8 fade-in"
+                className="tab-content ios-glass-surface rounded-[24px] p-6 md:p-8 fade-in"
               >
                 <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 mb-6">
                   <div>
-                    <h3 className="text-xl font-bold text-slate-900">Pengurusan Tahap</h3>
+                    <h3 className="text-xl font-bold text-slate-900 tracking-tight">Pengurusan Tahap</h3>
                     <p className="text-slate-500 text-xs mt-0.5">
                       Tetapkan klasifikasi Tahap (Tahap 1, 2, 3) dan Tahun (Tahun 1 hingga 6) bagi sekolah anda.
                     </p>
@@ -4481,9 +5287,9 @@ export default function App() {
                   <button
                     id="add-level-btn"
                     onClick={() => openAddForm('level')}
-                    className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold rounded-lg shadow-sm flex items-center gap-1 transition-all"
+                    className="ios-press px-4 py-2.5 bg-[#007AFF] hover:bg-[#0066dd] text-white font-semibold text-sm rounded-[12px] shadow-[0_6px_16px_-4px_rgba(0,122,255,0.42)] flex items-center gap-1.5 cursor-pointer shrink-0"
                   >
-                    <span>➕ Tambah Rekod Tahap</span>
+                    <span>+ Tambah Rekod Tahap</span>
                   </button>
                 </div>
 
@@ -4491,24 +5297,24 @@ export default function App() {
                 {showLevelForm && (
                   <div
                     id="add-level-form"
-                    className="mb-6 p-5 bg-slate-50 rounded-xl border border-slate-200 fade-in"
+                    className="mb-6 p-5 ios-glass-subpanel rounded-[18px] fade-in"
                   >
                     <h4
                       id="level-form-title"
-                      className="text-sm font-bold text-slate-800 uppercase tracking-wider mb-4"
+                      className="text-xs font-bold text-slate-700 uppercase tracking-wider mb-4"
                     >
                       {editingItem ? 'Ubah Data Tahap' : 'Daftar Tahap Baru'}
                     </h4>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-4">
                       <div>
-                        <label className="block text-xs font-bold text-slate-600 uppercase tracking-wider mb-1.5">
+                        <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1.5">
                           Tahap
                         </label>
                         <select
                           id="new-level-tahap"
                           value={newLevelTahap}
                           onChange={(e) => setNewLevelTahap(e.target.value)}
-                          className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white focus:outline-none focus:border-indigo-500 text-sm"
+                          className="w-full px-3.5 py-2.5 border border-slate-200/90 rounded-[12px] bg-white/90 focus:outline-none focus:ring-4 focus:ring-[#007AFF]/15 focus:border-[#007AFF] text-sm text-slate-900"
                         >
                           <option value="Tahap 1">Tahap 1</option>
                           <option value="Tahap 2">Tahap 2</option>
@@ -4516,14 +5322,14 @@ export default function App() {
                         </select>
                       </div>
                       <div>
-                        <label className="block text-xs font-bold text-slate-600 uppercase tracking-wider mb-1.5">
+                        <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1.5">
                           Tahun
                         </label>
                         <select
                           id="new-level-tahun"
                           value={newLevelTahun}
                           onChange={(e) => setNewLevelTahun(e.target.value)}
-                          className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white focus:outline-none focus:border-indigo-500 text-sm"
+                          className="w-full px-3.5 py-2.5 border border-slate-200/90 rounded-[12px] bg-white/90 focus:outline-none focus:ring-4 focus:ring-[#007AFF]/15 focus:border-[#007AFF] text-sm text-slate-900"
                         >
                           <option value="Tahun 1">Tahun 1</option>
                           <option value="Tahun 2">Tahun 2</option>
@@ -4539,14 +5345,14 @@ export default function App() {
                         id="save-level-btn"
                         disabled={savingLevel}
                         onClick={saveLevel}
-                        className="px-4 py-2 bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 font-semibold text-sm transition-all"
+                        className="ios-press px-4 py-2 bg-[#007AFF] hover:bg-[#0066dd] text-white rounded-[12px] font-semibold text-sm cursor-pointer disabled:opacity-60"
                       >
-                        💾 Simpan Data
+                        {savingLevel ? 'Menyimpan...' : 'Simpan Data'}
                       </button>
                       <button
                         id="cancel-level-btn"
                         onClick={() => hideForm('level')}
-                        className="px-4 py-2 bg-slate-200 text-slate-700 rounded-lg hover:bg-slate-300 font-semibold text-sm transition-all"
+                        className="ios-press px-4 py-2 bg-slate-200/80 text-slate-700 rounded-[12px] hover:bg-slate-200 font-semibold text-sm cursor-pointer"
                       >
                         Batal
                       </button>
@@ -4557,73 +5363,67 @@ export default function App() {
                 {/* Levels List Row / Table Mode */}
                 <div id="levels-list" className="w-full">
                   {!currentUser ? (
-                    <div className="text-center py-12 text-slate-400 bg-slate-50 border border-dashed border-slate-200 rounded-2xl">
-                      <span className="text-4xl block mb-2">🔒</span>
-                      <p className="text-sm font-semibold">Sila log masuk untuk melihat rekod maklumat.</p>
+                    <div className="text-center py-12 text-slate-400 ios-glass-subpanel rounded-[18px]">
+                      <p className="text-sm font-semibold text-slate-600">Sila log masuk untuk melihat rekod maklumat.</p>
                     </div>
                   ) : schoolLevels.length === 0 ? (
-                    <div className="text-center py-12 text-slate-400 bg-slate-50 border border-dashed border-slate-200 rounded-2xl">
-                      <span className="text-3xl block mb-2">📂</span>
-                      <p className="text-sm font-semibold">Tiada sebarang data disimpan setakat ini.</p>
+                    <div className="text-center py-12 text-slate-400 ios-glass-subpanel rounded-[18px]">
+                      <p className="text-sm font-semibold text-slate-600">Tiada sebarang data disimpan setakat ini.</p>
                       <p className="text-xs mt-1">Sila tambah rekod baru menggunakan butang di atas.</p>
                     </div>
                   ) : (
-                    <div className="overflow-x-auto border border-slate-200/80 rounded-xl shadow-xs bg-white">
+                    <div className="overflow-x-auto border border-slate-200/75 rounded-[18px] bg-white/75 backdrop-blur-md">
                       <table className="w-full text-left border-collapse">
                         <thead>
-                          <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 text-xs font-bold uppercase tracking-wider">
+                          <tr className="bg-slate-50/80 border-b border-slate-200/80 text-slate-500 text-[11px] font-bold uppercase tracking-wider">
                             <th className="py-3.5 px-4 w-16 text-center">Bil.</th>
                             <th className="py-3.5 px-4">Tahap</th>
                             <th className="py-3.5 px-4">Tahun</th>
                             <th className="py-3.5 px-4 text-right w-44">Tindakan</th>
                           </tr>
                         </thead>
-                        <tbody className="divide-y divide-slate-100 text-sm">
+                        <tbody className="divide-y divide-slate-200/60 text-sm">
                           {schoolLevels.map((item, index) => {
                             const levelName = item.level || item.name || 'Tahap 1';
-                            const levelBadgeColor =
+                            const levelTextColor =
                               levelName === 'Tahap 1'
-                                ? 'bg-blue-100 text-blue-800'
+                                ? 'text-[#007AFF]'
                                 : levelName === 'Tahap 3'
-                                ? 'bg-purple-100 text-purple-800'
-                                : 'bg-emerald-100 text-emerald-800';
+                                ? 'text-[#5856D6]'
+                                : 'text-emerald-700';
                             return (
                               <tr
                                 key={item.id}
-                                className="hover:bg-indigo-50/40 transition-colors duration-150"
+                                className="hover:bg-[#007AFF]/[0.04] transition-colors duration-150"
                               >
-                                <td className="py-3 px-4 text-center">
-                                  <span className="inline-flex items-center justify-center w-6 h-6 rounded-full bg-indigo-50 text-indigo-700 font-bold text-xxs">
-                                    #{index + 1}
+                                <td className="py-3 px-4 text-center font-mono-num tabular-nums text-xs font-semibold text-slate-500">
+                                  {index + 1}
+                                </td>
+                                <td className="py-3 px-4">
+                                  <span className={`text-xs font-bold ${levelTextColor} uppercase`}>
+                                    {levelName}
                                   </span>
                                 </td>
                                 <td className="py-3 px-4">
-                                  <span
-                                    className={`inline-flex items-center gap-1.5 px-3 py-1 text-xs font-bold ${levelBadgeColor} rounded-md uppercase`}
-                                  >
-                                    🏷️ {levelName}
-                                  </span>
-                                </td>
-                                <td className="py-3 px-4">
-                                  <span className="inline-flex items-center gap-1.5 text-xs font-bold text-indigo-700 bg-indigo-50 px-3 py-1 rounded-md uppercase">
-                                    📅 {item.role || 'Tahun 1'}
+                                  <span className="text-xs font-semibold text-slate-700 uppercase">
+                                    {item.role || 'Tahun 1'}
                                   </span>
                                 </td>
                                 <td className="py-3 px-4 text-right">
-                                  <div className="inline-flex items-center justify-end gap-2">
+                                  <div className="inline-flex items-center justify-end gap-1.5">
                                     <button
                                       onClick={() => editItem('levels', item.id)}
-                                      className="px-3 py-1.5 bg-slate-50 hover:bg-indigo-50 text-slate-600 hover:text-indigo-600 border border-slate-200/80 rounded-lg font-bold text-xs transition flex items-center gap-1"
+                                      className="ios-press px-3 py-1.5 bg-white/90 hover:bg-[#007AFF]/10 text-slate-700 hover:text-[#0066dd] border border-slate-200/80 rounded-[10px] font-semibold text-xs cursor-pointer"
                                     >
-                                      ✏️ Edit
+                                      Edit
                                     </button>
                                     <button
                                       onClick={() =>
                                         confirmDeleteItem(item.id, `${item.name} - ${item.role}`)
                                       }
-                                      className="px-3 py-1.5 bg-red-50 hover:bg-red-100 text-red-600 rounded-lg font-bold text-xs transition flex items-center gap-1"
+                                      className="ios-press px-3 py-1.5 bg-rose-50/90 hover:bg-rose-100 text-rose-600 rounded-[10px] font-semibold text-xs cursor-pointer"
                                     >
-                                      🗑️ Padam
+                                      Padam
                                     </button>
                                   </div>
                                 </td>
@@ -4642,64 +5442,69 @@ export default function App() {
             {currentTab === 6 && (
               <div
                 id="section-6"
-                className="tab-content bg-white rounded-2xl shadow-sm border border-slate-200/80 p-6 md:p-8 fade-in"
+                className="tab-content ios-glass-surface rounded-[24px] p-6 md:p-8 fade-in"
               >
                 <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4 mb-6">
                   <div>
-                    <h3 className="text-xl font-bold text-slate-900">Matriks Pemetaan Pengajaran</h3>
+                    <h3 className="text-xl font-bold text-slate-900 tracking-tight">Matriks Pemetaan Pengajaran</h3>
                     <p className="text-slate-500 text-xs mt-0.5">
                       Urus gandingan guru dan subjek di dalam kelas. Jumlah waktu beban guru akan dihitung secara automatik.
                     </p>
                   </div>
-                  <div className="flex flex-col gap-2 sm:items-stretch shrink-0">
-                    <button
-                      type="button"
-                      onClick={confirmClearAssignments}
-                      className="px-3.5 py-2 bg-slate-100 hover:bg-rose-50 hover:text-rose-600 rounded-lg font-bold text-slate-600 text-sm border border-transparent hover:border-rose-100 transition-all cursor-pointer"
-                    >
-                      🗑️ Padam Semua Gandingan
-                    </button>
+                  <div className="flex flex-wrap sm:flex-nowrap gap-2 shrink-0">
                     <button
                       type="button"
                       onClick={exportSchoolDataJson}
-                      className="px-3.5 py-2 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 rounded-lg font-bold text-sm border border-indigo-200/80 transition-all flex items-center justify-center gap-1.5 cursor-pointer"
+                      className="ios-press px-3.5 py-2 bg-[#007AFF]/10 hover:bg-[#007AFF]/15 text-[#0066dd] rounded-[12px] font-semibold text-xs border border-[#007AFF]/20 flex items-center justify-center gap-1.5 cursor-pointer"
                     >
-                      📥 Eksport Data (JSON)
+                      <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
+                      </svg>
+                      <span>Eksport Data (JSON)</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={confirmClearAssignments}
+                      className="ios-press px-3.5 py-2 bg-slate-200/70 hover:bg-rose-50 hover:text-rose-600 rounded-[12px] font-semibold text-slate-600 text-xs border border-transparent hover:border-rose-200 cursor-pointer"
+                    >
+                      Padam Semua Gandingan
                     </button>
                   </div>
                 </div>
 
                 {/* Interactive Help Banner */}
-                <div className="mb-6 p-4 bg-indigo-50/50 border border-indigo-100 rounded-xl flex items-start space-x-3">
-                  <span className="text-indigo-600 text-lg">ℹ️</span>
-                  <div className="text-xs text-indigo-800 leading-relaxed">
-                    <p className="font-bold">Panduan Matriks Pemetaan:</p>
+                <div className="mb-6 p-4 ios-glass-subpanel rounded-[16px] flex items-start space-x-3">
+                  <div className="w-7 h-7 rounded-[9px] bg-[#007AFF]/12 text-[#007AFF] flex items-center justify-center shrink-0 mt-0.5">
+                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+                    </svg>
+                  </div>
+                  <div className="text-xs text-slate-600 leading-relaxed">
+                    <p className="font-bold text-slate-800">Panduan Matriks Pemetaan:</p>
                     <p className="mt-0.5">
                       1. Matriks memaparkan semua kelas berdaftar di bahagian baris, dan mata pelajaran di bahagian lajur.
                     </p>
                     <p>
-                      2. Pilih nama guru dari senarai bagi setiap kotak sel kelas - subjek. Tekan + untuk masukkan nama guru pairing (sehingga 3 orang guru) jika ada
+                      2. Pilih nama guru dari senarai bagi setiap kotak sel kelas - subjek. Tekan <span className="font-mono-num font-bold text-[#007AFF]">+</span> untuk masukkan guru pairing (sehingga 3 orang), atau tekan <span className="font-mono-num font-bold text-amber-600">*</span> untuk menggabungkan beberapa kelas dalam waktu mengajar yang sama.
                     </p>
                     <p>
-                      3. Sistem akan mengira jumlah peruntukan waktu mengajar mingguan guru secara automatik di Tab Laporan Pemetaan Guru.
+                      3. Jumlah peruntukan waktu mengajar mingguan guru dihitung secara automatik (kelas gabungan dikira sekali sahaja) di Tab Laporan Pemetaan Guru.
                     </p>
                   </div>
                 </div>
 
-                {/* Matrix Table Outer Container for horizontal scroll */}
-                <div className="border border-slate-200 rounded-xl overflow-hidden shadow-sm">
-                  <div id="schedule-table" className="overflow-x-auto custom-scrollbar">
+                {/* Matrix Table Outer Container for horizontal & vertical scroll */}
+                <div className="border border-slate-200/80 rounded-[18px] overflow-hidden bg-white/80 backdrop-blur-md">
+                  <div id="schedule-table" className="overflow-auto max-h-[72vh] custom-scrollbar">
                     {!currentUser ? (
-                      <div className="text-center py-12 text-slate-400 bg-slate-50">
-                        <span className="text-4xl block mb-2">🔒</span>
-                        <p className="text-sm font-semibold">
+                      <div className="text-center py-12 text-slate-400">
+                        <p className="text-sm font-semibold text-slate-600">
                           Sila log masuk untuk mengurus jadual pengajaran.
                         </p>
                       </div>
                     ) : schoolClasses.length === 0 || schoolSubjects.length === 0 ? (
-                      <div className="text-center py-12 text-slate-400 bg-slate-50">
-                        <span className="text-3xl block mb-2">📋</span>
-                        <p className="text-sm font-bold">
+                      <div className="text-center py-12 text-slate-400">
+                        <p className="text-sm font-bold text-slate-600">
                           Sila pastikan data Kelas dan Mata Pelajaran diisi terlebih dahulu.
                         </p>
                         <p className="text-xs mt-1">
@@ -4707,36 +5512,36 @@ export default function App() {
                         </p>
                       </div>
                     ) : (
-                      <table className="w-full border-separate border-spacing-0 border border-slate-200 text-sm whitespace-nowrap">
+                      <table className="w-full border-separate border-spacing-0 text-sm whitespace-nowrap">
                         <thead>
-                          <tr className="bg-slate-100 text-slate-700 text-left">
-                            <th className="sticky left-0 z-20 bg-slate-100 border-r border-b border-slate-200 p-4 text-center font-extrabold text-slate-600 w-16 min-w-[4rem]">
+                          <tr className="bg-slate-100/95 text-slate-600 text-left text-[11px] uppercase tracking-wider">
+                            <th className="sticky top-0 left-0 z-30 bg-slate-100/95 backdrop-blur-md border-r border-b border-slate-200/80 p-3.5 text-center font-bold text-slate-600 w-16 min-w-[4rem] shadow-[0_2px_4px_-2px_rgba(15,23,42,0.06)]">
                               BIL.
                             </th>
-                            <th className="sticky left-16 z-20 bg-slate-100 border-r border-b border-slate-200 p-4 font-extrabold text-slate-600 w-44 min-w-[11rem] shadow-[2px_0_5px_-2px_rgba(15,23,42,0.08)]">
+                            <th className="sticky top-0 left-16 z-30 bg-slate-100/95 backdrop-blur-md border-r border-b border-slate-200/80 p-3.5 font-bold text-slate-600 w-44 min-w-[11rem] shadow-[2px_2px_6px_-2px_rgba(15,23,42,0.08)]">
                               KELAS \ SUBJEK
                             </th>
                             {schoolSubjects.map((subject) => (
                               <th
                                 key={subject.id}
                                 title={subject.name}
-                                className="border-r border-b border-slate-200 px-3 py-3.5 font-extrabold text-slate-700 text-center uppercase tracking-tight w-auto whitespace-nowrap bg-slate-100"
+                                className="sticky top-0 z-20 border-r border-b border-slate-200/80 px-3 py-3.5 font-bold text-slate-700 text-center uppercase tracking-tight w-auto whitespace-nowrap bg-slate-100/95 backdrop-blur-md shadow-[0_2px_4px_-2px_rgba(15,23,42,0.06)]"
                               >
                                 {subject.class_id || subject.name}
                               </th>
                             ))}
                           </tr>
                         </thead>
-                        <tbody className="divide-y divide-slate-100">
+                        <tbody className="divide-y divide-slate-200/60">
                           {schoolClasses.map((cls, index) => (
-                            <tr key={cls.id} className="hover:bg-indigo-50/20 transition-colors">
-                              <td className="sticky left-0 z-10 bg-slate-50 border-r border-b border-slate-200 p-4 text-center font-bold text-indigo-600 w-16 min-w-[4rem]">
+                            <tr key={cls.id} className="hover:bg-[#007AFF]/[0.03] transition-colors">
+                              <td className="sticky left-0 z-10 bg-slate-50/95 backdrop-blur-sm border-r border-b border-slate-200/80 p-3.5 text-center font-mono-num tabular-nums font-bold text-[#007AFF] text-xs w-16 min-w-[4rem]">
                                 {index + 1}
                               </td>
-                              <td className="sticky left-16 z-10 bg-slate-50 border-r border-b border-slate-200 p-4 font-extrabold text-slate-800 w-44 min-w-[11rem] shadow-[2px_0_5px_-2px_rgba(15,23,42,0.08)]">
+                              <td className="sticky left-16 z-10 bg-slate-50/95 backdrop-blur-sm border-r border-b border-slate-200/80 p-3.5 font-bold text-slate-900 w-44 min-w-[11rem] shadow-[2px_0_6px_-2px_rgba(15,23,42,0.06)]">
                                 <div className="flex flex-col">
-                                  <span>🎒 {cls.name}</span>
-                                  <span className="text-[10px] font-bold text-slate-400 tracking-wider mt-0.5 uppercase">
+                                  <span className="text-xs font-bold uppercase tracking-tight">{cls.name}</span>
+                                  <span className="text-[10px] font-semibold text-slate-400 tracking-wider mt-0.5 uppercase">
                                     {cls.level || 'Tahap 1'}
                                   </span>
                                 </div>
@@ -4757,6 +5562,18 @@ export default function App() {
                                   assignment && assignment.subject
                                     ? schoolTeachers.find((t) => t.id === assignment.subject)
                                     : null;
+                                const combinedPartnerIds = getSymmetricPartnerIdsForCell(
+                                  cls.id,
+                                  subject.id
+                                );
+                                const combinedPartnerClasses = combinedPartnerIds
+                                  .map((pid) => schoolClasses.find((c) => c.id === pid))
+                                  .filter((c): c is DataRecord => Boolean(c))
+                                  .sort((a, b) =>
+                                    (a.name || '').localeCompare(b.name || '', 'ms', {
+                                      numeric: true,
+                                    })
+                                  );
                                 const showThirdSlot =
                                   Boolean(assignment?.subject) ||
                                   Boolean(expandedThirdTeacherCells[cellKey]);
@@ -4766,13 +5583,15 @@ export default function App() {
                                   showThirdSlot;
                                 const highlightBg =
                                   assignedTeacher || assignedTeacher2 || assignedTeacher3
-                                    ? 'bg-emerald-50/30'
-                                    : 'bg-slate-50/10';
+                                    ? 'bg-emerald-500/[0.04]'
+                                    : combinedPartnerClasses.length > 0
+                                    ? 'bg-amber-500/[0.05]'
+                                    : 'bg-white/40';
 
                                 return (
                                   <td
                                     key={subject.id}
-                                    className={`border-r border-b border-slate-200 p-2 w-auto whitespace-nowrap transition-all duration-150 ${highlightBg}`}
+                                    className={`border-r border-b border-slate-200/75 p-2 w-auto whitespace-nowrap transition-colors duration-150 ${highlightBg}`}
                                   >
                                     <div className="flex items-center gap-1.5 min-w-max">
                                       <select
@@ -4780,7 +5599,7 @@ export default function App() {
                                         onChange={(e) =>
                                           updateAssignment(cls.id, subject.id, e.target.value, 1)
                                         }
-                                        className="matrix-select w-auto min-w-[115px] flex-1 pl-2.5 pr-7 py-1.5 border border-slate-200 focus:border-indigo-500 rounded-lg focus:outline-none text-xs font-semibold text-slate-700 bg-white"
+                                        className="matrix-select w-auto min-w-[115px] flex-1 pl-2.5 pr-7 py-1.5 border border-slate-200/90 focus:border-[#007AFF] focus:ring-2 focus:ring-[#007AFF]/15 rounded-[10px] focus:outline-none text-xs font-semibold text-slate-700 bg-white/95"
                                       >
                                         <option value="">-- Tiada Guru --</option>
                                         {schoolTeachers.map((teacher) => (
@@ -4799,11 +5618,29 @@ export default function App() {
                                             }))
                                           }
                                           title="Tambah Guru Kedua"
-                                          className="shrink-0 w-7 h-7 flex items-center justify-center rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-600 font-bold text-sm border border-indigo-200/60 transition-all"
+                                          className="ios-press shrink-0 w-7 h-7 flex items-center justify-center rounded-[9px] bg-[#007AFF]/10 hover:bg-[#007AFF]/18 text-[#007AFF] font-bold text-sm border border-[#007AFF]/20 cursor-pointer"
                                         >
                                           +
                                         </button>
                                       )}
+                                      <button
+                                        type="button"
+                                        onClick={() => openCombineClassModal(cls.id, subject.id)}
+                                        title={
+                                          combinedPartnerClasses.length > 0
+                                            ? `Gabung Kelas (${combinedPartnerClasses
+                                                .map((c) => c.subject || c.name)
+                                                .join(', ')})`
+                                            : 'Gabung Kelas (Sama Waktu Mengajar)'
+                                        }
+                                        className={`ios-press shrink-0 w-7 h-7 flex items-center justify-center rounded-[9px] font-bold text-sm border cursor-pointer ${
+                                          combinedPartnerClasses.length > 0
+                                            ? 'bg-amber-500 hover:bg-amber-600 text-white border-amber-500 shadow-xs'
+                                            : 'bg-amber-500/10 hover:bg-amber-500/20 text-amber-700 border-amber-500/25'
+                                        }`}
+                                      >
+                                        *
+                                      </button>
                                     </div>
                                     {showSecondSlot && (
                                       <div className="flex items-center gap-1.5 mt-1.5 min-w-max">
@@ -4812,7 +5649,7 @@ export default function App() {
                                           onChange={(e) =>
                                             updateAssignment(cls.id, subject.id, e.target.value, 2)
                                           }
-                                          className="matrix-select w-auto min-w-[115px] flex-1 pl-2.5 pr-7 py-1.5 border border-indigo-200 focus:border-indigo-500 rounded-lg focus:outline-none text-xs font-semibold text-slate-700 bg-white"
+                                          className="matrix-select w-auto min-w-[115px] flex-1 pl-2.5 pr-7 py-1.5 border border-[#007AFF]/25 focus:border-[#007AFF] focus:ring-2 focus:ring-[#007AFF]/15 rounded-[10px] focus:outline-none text-xs font-semibold text-slate-700 bg-white/95"
                                         >
                                           <option value="">-- Guru Kedua --</option>
                                           {schoolTeachers.map((teacher) => (
@@ -4831,7 +5668,7 @@ export default function App() {
                                               }))
                                             }
                                             title="Tambah Guru Ketiga"
-                                            className="shrink-0 w-7 h-7 flex items-center justify-center rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-600 font-bold text-sm border border-indigo-200/60 transition-all"
+                                            className="ios-press shrink-0 w-7 h-7 flex items-center justify-center rounded-[9px] bg-[#007AFF]/10 hover:bg-[#007AFF]/18 text-[#007AFF] font-bold text-sm border border-[#007AFF]/20 cursor-pointer"
                                           >
                                             +
                                           </button>
@@ -4842,7 +5679,7 @@ export default function App() {
                                             updateAssignment(cls.id, subject.id, '', 2)
                                           }
                                           title="Padam Guru Kedua"
-                                          className="shrink-0 w-7 h-7 flex items-center justify-center rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-600 font-bold text-xs border border-rose-200/60 transition-all"
+                                          className="ios-press shrink-0 w-7 h-7 flex items-center justify-center rounded-[9px] bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 font-bold text-xs border border-rose-500/20 cursor-pointer"
                                         >
                                           ✕
                                         </button>
@@ -4855,7 +5692,7 @@ export default function App() {
                                           onChange={(e) =>
                                             updateAssignment(cls.id, subject.id, e.target.value, 3)
                                           }
-                                          className="matrix-select w-auto min-w-[115px] flex-1 pl-2.5 pr-7 py-1.5 border border-indigo-200 focus:border-indigo-500 rounded-lg focus:outline-none text-xs font-semibold text-slate-700 bg-white"
+                                          className="matrix-select w-auto min-w-[115px] flex-1 pl-2.5 pr-7 py-1.5 border border-[#007AFF]/25 focus:border-[#007AFF] focus:ring-2 focus:ring-[#007AFF]/15 rounded-[10px] focus:outline-none text-xs font-semibold text-slate-700 bg-white/95"
                                         >
                                           <option value="">-- Guru Ketiga --</option>
                                           {schoolTeachers.map((teacher) => (
@@ -4870,11 +5707,29 @@ export default function App() {
                                             updateAssignment(cls.id, subject.id, '', 3)
                                           }
                                           title="Padam Guru Ketiga"
-                                          className="shrink-0 w-7 h-7 flex items-center justify-center rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-600 font-bold text-xs border border-rose-200/60 transition-all"
+                                          className="ios-press shrink-0 w-7 h-7 flex items-center justify-center rounded-[9px] bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 font-bold text-xs border border-rose-500/20 cursor-pointer"
                                         >
                                           ✕
                                         </button>
                                       </div>
+                                    )}
+                                    {combinedPartnerClasses.length > 0 && (
+                                      <button
+                                        type="button"
+                                        onClick={() => openCombineClassModal(cls.id, subject.id)}
+                                        title={`Gabung bersama: ${combinedPartnerClasses
+                                          .map((c) => c.name)
+                                          .join(', ')}`}
+                                        className="mt-1.5 w-full px-2 py-1 rounded-[8px] bg-amber-500/12 hover:bg-amber-500/20 border border-amber-500/25 text-amber-800 text-[10px] font-bold flex items-center gap-1 transition-colors cursor-pointer text-left"
+                                      >
+                                        <span>*</span>
+                                        <span className="truncate">
+                                          Gabung:{' '}
+                                          {combinedPartnerClasses
+                                            .map((c) => c.subject || c.name)
+                                            .join(', ')}
+                                        </span>
+                                      </button>
                                     )}
                                   </td>
                                 );
@@ -4893,10 +5748,10 @@ export default function App() {
             {currentTab === 7 && (
               <div
                 id="section-7"
-                className="tab-content bg-white rounded-2xl shadow-sm border border-slate-200/80 p-6 md:p-8 fade-in"
+                className="tab-content ios-glass-surface rounded-[24px] p-6 md:p-8 fade-in"
               >
                 <div className="mb-6">
-                  <h3 className="text-xl font-bold text-slate-900">
+                  <h3 className="text-xl font-bold text-slate-900 tracking-tight">
                     Laporan Pemetaan &amp; Beban Tugas Guru
                   </h3>
                   <p className="text-slate-500 text-xs mt-0.5">
@@ -4905,44 +5760,46 @@ export default function App() {
                 </div>
                 <div id="teacher-report" className="space-y-4">
                   {!currentUser ? (
-                    <div className="text-center py-12 text-slate-400 bg-slate-50 border border-dashed border-slate-200 rounded-2xl">
-                      <span className="text-4xl block mb-2">🔒</span>
-                      <p className="text-sm font-semibold">
+                    <div className="text-center py-12 text-slate-400 ios-glass-subpanel rounded-[18px]">
+                      <p className="text-sm font-semibold text-slate-600">
                         Sila log masuk untuk melihat analisa beban guru.
                       </p>
                     </div>
                   ) : schoolTeachers.length === 0 ? (
-                    <div className="text-center py-12 text-slate-400 bg-slate-50 border border-dashed border-slate-200 rounded-2xl">
-                      <span className="text-3xl block mb-2">📊</span>
-                      <p className="text-sm font-bold">Tiada data guru berdaftar.</p>
+                    <div className="text-center py-12 text-slate-400 ios-glass-subpanel rounded-[18px]">
+                      <p className="text-sm font-bold text-slate-600">Tiada data guru berdaftar.</p>
                     </div>
                   ) : (
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
                       {teacherReportData.map((data) => {
                         const maxLimit = data.teacher.maxHours || 30;
                         const currentLoadRatio = (data.totalHours / maxLimit) * 100;
                         const isBurnout = data.totalHours > maxLimit;
-                        const progressColor = isBurnout ? 'bg-rose-500' : 'bg-indigo-600';
+                        const progressColor = isBurnout ? 'bg-rose-500' : 'bg-[#007AFF]';
 
                         return (
                           <div
                             key={data.teacher.id}
-                            className="bg-white border border-slate-200 p-5 rounded-2xl shadow-xs hover:shadow-md transition-all"
+                            className="bg-white/80 backdrop-blur-md border border-slate-200/75 p-5 rounded-[20px] shadow-[0_6px_18px_-12px_rgba(15,23,42,0.2)] hover:border-[#007AFF]/30 transition-all"
                           >
-                            <div className="flex items-start justify-between">
-                              <div>
-                                <h4 className="font-extrabold text-slate-800 text-sm uppercase leading-tight">
-                                  👨‍🏫 {data.teacher.name}
+                            <div className="flex items-start justify-between gap-3">
+                              <div className="min-w-0">
+                                <h4 className="font-bold text-slate-900 text-sm uppercase leading-tight truncate">
+                                  {data.teacher.name}
                                 </h4>
-                                <p className="text-xs text-indigo-600 font-bold tracking-wider mt-0.5 uppercase">
+                                <p className="text-[11px] text-[#007AFF] font-semibold tracking-wider mt-0.5 uppercase">
                                   {data.teacher.subject || 'GURU SEKOLAH'}
                                 </p>
                               </div>
-                              <div className="text-right">
-                                <span className="text-2xl font-black text-indigo-700 leading-none">
+                              <div className="text-right shrink-0">
+                                <span
+                                  className={`font-mono-num tabular-nums text-2xl font-extrabold leading-none ${
+                                    isBurnout ? 'text-rose-600' : 'text-[#007AFF]'
+                                  }`}
+                                >
                                   {data.totalHours.toFixed(0)}
                                 </span>
-                                <span className="text-[10px] font-bold text-slate-400 block tracking-wider uppercase">
+                                <span className="text-[10px] font-semibold text-slate-400 block tracking-wider uppercase mt-0.5">
                                   waktu / minggu
                                 </span>
                               </div>
@@ -4950,32 +5807,32 @@ export default function App() {
 
                             {/* Visual Progress Bar Burden Indicator */}
                             <div className="mt-4">
-                              <div className="flex justify-between text-[10px] font-bold text-slate-500 mb-1">
+                              <div className="flex justify-between text-[11px] font-semibold text-slate-500 mb-1.5">
                                 <span>KPI Beban Tugas</span>
                                 <span
-                                  className={
-                                    isBurnout ? 'text-rose-600 font-black' : 'text-slate-600'
-                                  }
+                                  className={`font-mono-num tabular-nums ${
+                                    isBurnout ? 'text-rose-600 font-bold' : 'text-slate-700'
+                                  }`}
                                 >
                                   {data.totalHours.toFixed(0)} / {maxLimit} waktu
                                 </span>
                               </div>
-                              <div className="w-full bg-slate-100 rounded-full h-2 overflow-hidden">
+                              <div className="w-full bg-slate-200/75 rounded-full h-2 overflow-hidden">
                                 <div
-                                  className={`${progressColor} h-2 rounded-full transition-all duration-500`}
+                                  className={`${progressColor} h-2 rounded-full transition-all duration-300`}
                                   style={{ width: `${Math.min(currentLoadRatio, 100)}%` }}
                                 ></div>
                               </div>
                               {isBurnout && (
-                                <p className="text-xxs font-bold text-rose-600 mt-1">
-                                  ⚠️ Melebihi beban maksimum waktu mengajar guru semak semula!
+                                <p className="text-[11px] font-semibold text-rose-600 mt-1.5">
+                                  Melebihi had maksimum waktu mengajar guru.
                                 </p>
                               )}
                             </div>
 
-                            <div className="mt-4 pt-3 border-t border-slate-100 space-y-2">
+                            <div className="mt-4 pt-3.5 border-t border-slate-200/65 space-y-2">
                               <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">
-                                Perincian Jadual:
+                                Perincian Jadual
                               </p>
                               {data.subjects.length === 0 ? (
                                 <p className="text-xs text-slate-400 italic">
@@ -4983,35 +5840,22 @@ export default function App() {
                                 </p>
                               ) : (
                                 <div className="space-y-1.5">
-                                  {data.subjects.map((subj, sIdx) => {
-                                    const allClasses = [
-                                      ...subj.classesT1,
-                                      ...subj.classesT2,
-                                      ...subj.classesT3,
-                                    ].sort();
-                                    const t1Count = subj.classesT1.length;
-                                    const t2Count = subj.classesT2.length;
-                                    const t3Count = subj.classesT3.length;
-                                    const t1Time = parseFloat(subj.timeT1) || 0;
-                                    const t2Time = parseFloat(subj.timeT2) || 0;
-                                    const t3Time = parseFloat(subj.timeT3) || 0;
-                                    const subjectTotal =
-                                      t1Count * t1Time + t2Count * t2Time + t3Count * t3Time;
-
-                                    return (
-                                      <div
-                                        key={sIdx}
-                                        className="flex items-start justify-between text-xs pb-1 border-b border-slate-50 last:border-0 last:pb-0 gap-2"
-                                      >
-                                        <span className="text-slate-700 font-semibold break-words flex-1">
-                                          📖 {subj.subjectName} ({allClasses.join(', ')})
+                                  {data.subjects.map((subj, sIdx) => (
+                                    <div
+                                      key={sIdx}
+                                      className="flex items-start justify-between text-xs pb-1.5 border-b border-slate-200/50 last:border-0 last:pb-0 gap-2"
+                                    >
+                                      <span className="text-slate-700 font-semibold break-words flex-1">
+                                        {subj.subjectName}{' '}
+                                        <span className="text-slate-400 font-medium">
+                                          ({subj.displayClasses.join(', ')})
                                         </span>
-                                        <span className="text-slate-600 font-bold shrink-0">
-                                          {subjectTotal} Wkt
-                                        </span>
-                                      </div>
-                                    );
-                                  })}
+                                      </span>
+                                      <span className="font-mono-num tabular-nums text-slate-700 font-bold shrink-0">
+                                        {subj.subjectHours} wkt
+                                      </span>
+                                    </div>
+                                  ))}
                                 </div>
                               )}
                             </div>
@@ -5028,65 +5872,65 @@ export default function App() {
             {currentTab === 8 && (
               <div
                 id="section-8"
-                className="tab-content bg-white rounded-2xl shadow-sm border border-slate-200/80 p-6 md:p-8 fade-in"
+                className="tab-content ios-glass-surface rounded-[24px] p-6 md:p-8 fade-in"
               >
                 <div className="mb-6">
-                  <h3 className="text-xl font-bold text-slate-900">Laporan Pemetaan Kelas</h3>
+                  <h3 className="text-xl font-bold text-slate-900 tracking-tight">Laporan Pemetaan Kelas</h3>
                   <p className="text-slate-500 text-xs mt-0.5">
                     Rumusan terperinci subjek, guru, dan jumlah waktu terkumpul seminggu bagi setiap kelas.
                   </p>
                 </div>
                 <div id="class-report" className="space-y-4">
                   {!currentUser ? (
-                    <div className="text-center py-12 text-slate-400 bg-slate-50 border border-dashed border-slate-200 rounded-2xl">
-                      <span className="text-4xl block mb-2">🔒</span>
-                      <p className="text-sm font-semibold">
+                    <div className="text-center py-12 text-slate-400 ios-glass-subpanel rounded-[18px]">
+                      <p className="text-sm font-semibold text-slate-600">
                         Sila log masuk untuk melihat laporan analitik kelas.
                       </p>
                     </div>
                   ) : schoolClasses.length === 0 ? (
-                    <div className="text-center py-12 text-slate-400 bg-slate-50 border border-dashed border-slate-200 rounded-2xl">
-                      <span className="text-3xl block mb-2">📈</span>
-                      <p className="text-sm font-bold">Tiada data kelas berdaftar.</p>
+                    <div className="text-center py-12 text-slate-400 ios-glass-subpanel rounded-[18px]">
+                      <p className="text-sm font-bold text-slate-600">Tiada data kelas berdaftar.</p>
                     </div>
                   ) : (
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
                       {classReportData.map((data) => (
                         <div
                           key={data.class.id}
-                          className="bg-white border border-slate-200 p-5 rounded-2xl shadow-xs hover:shadow-md transition-all"
+                          className="bg-white/80 backdrop-blur-md border border-slate-200/75 p-5 rounded-[20px] shadow-[0_6px_18px_-12px_rgba(15,23,42,0.2)] hover:border-[#007AFF]/30 transition-all"
                         >
-                          <div className="flex items-start justify-between">
-                            <div>
-                              <h4 className="font-extrabold text-slate-800 text-sm uppercase leading-tight">
-                                🎒 Kelas: {data.class.name}
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="min-w-0">
+                              <h4 className="font-bold text-slate-900 text-sm uppercase leading-tight">
+                                {data.class.name}
                               </h4>
-                              <p className="text-xs text-indigo-600 font-bold tracking-wider mt-0.5 uppercase">
-                                👨‍🏫 Guru Kelas: {data.classTeacher}
+                              <p className="text-xs text-[#007AFF] font-semibold tracking-tight mt-0.5 uppercase truncate">
+                                Guru Kelas: {data.classTeacher}
                               </p>
-                              <span
-                                className={`inline-block px-2 py-0.5 text-[9px] font-bold ${
+                              <p
+                                className={`text-[11px] font-semibold mt-1 ${
                                   data.class.level === 'Tahap 1'
-                                    ? 'bg-blue-100 text-blue-800'
-                                    : 'bg-emerald-100 text-emerald-800'
-                                } rounded-full mt-1.5`}
+                                    ? 'text-[#007AFF]'
+                                    : data.class.level === 'Tahap 3'
+                                    ? 'text-[#5856D6]'
+                                    : 'text-emerald-700'
+                                }`}
                               >
                                 {data.class.level || 'Tahap 1'}
-                              </span>
+                              </p>
                             </div>
-                            <div className="text-right">
-                              <span className="text-2xl font-black text-indigo-700 leading-none">
+                            <div className="text-right shrink-0">
+                              <span className="font-mono-num tabular-nums text-2xl font-extrabold text-[#007AFF] leading-none">
                                 {data.totalHours.toFixed(0)}
                               </span>
-                              <span className="text-[10px] font-bold text-slate-400 block tracking-wider uppercase">
+                              <span className="text-[10px] font-semibold text-slate-400 block tracking-wider uppercase mt-0.5">
                                 Jumlah Waktu
                               </span>
                             </div>
                           </div>
 
-                          <div className="mt-4 pt-3 border-t border-slate-100 space-y-2">
+                          <div className="mt-4 pt-3.5 border-t border-slate-200/65 space-y-2">
                             <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">
-                              Subjek &amp; Guru Gandingan:
+                              Subjek &amp; Guru Gandingan
                             </p>
                             {data.subjectTeachers.length === 0 ? (
                               <p className="text-xs text-slate-400 italic">
@@ -5097,17 +5941,24 @@ export default function App() {
                                 {data.subjectTeachers.map((st, idx) => (
                                   <div
                                     key={idx}
-                                    className="flex items-center justify-between text-xs pb-1 border-b border-slate-50 last:border-0 last:pb-0"
+                                    className="flex items-center justify-between text-xs pb-1.5 border-b border-slate-200/50 last:border-0 last:pb-0 gap-2"
                                   >
-                                    <div className="flex flex-col">
-                                      <span className="text-slate-800 font-bold uppercase">
+                                    <div className="flex flex-col min-w-0">
+                                      <span className="text-slate-900 font-bold uppercase truncate">
                                         {st.subjectName}
                                       </span>
-                                      <span className="text-[10px] text-slate-500 font-semibold">
+                                      <span className="text-[11px] text-slate-500 font-medium truncate">
                                         {st.teacherName}
                                       </span>
+                                      {st.combinedWithNames.length > 0 && (
+                                        <span className="text-[10px] text-amber-700 font-semibold">
+                                          * Gabung bersama: {st.combinedWithNames.join(', ')}
+                                        </span>
+                                      )}
                                     </div>
-                                    <span className="text-slate-600 font-bold">{st.time} waktu</span>
+                                    <span className="font-mono-num tabular-nums text-slate-700 font-bold shrink-0">
+                                      {st.time} wkt
+                                    </span>
                                   </div>
                                 ))}
                               </div>
@@ -5125,14 +5976,14 @@ export default function App() {
             {currentTab === 9 && (
               <div
                 id="section-9"
-                className="tab-content bg-white rounded-2xl shadow-sm border border-slate-200/80 p-6 md:p-8 fade-in"
+                className="tab-content ios-glass-surface rounded-[24px] p-6 md:p-8 fade-in"
               >
                 <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 mb-6">
                   <div>
                     <div className="flex items-center gap-2">
-                      <h3 className="text-xl font-bold text-slate-900">Penjanaan Dokumen Cetak</h3>
-                      <span className="hidden px-2.5 py-0.5 text-[11px] font-bold bg-indigo-50 text-indigo-700 rounded-md border border-indigo-200">
-                        📐 A4 Landskap • Auto-Fit 1 Muka Surat ({Math.round(printScale * 100)}%)
+                      <h3 className="text-xl font-bold text-slate-900 tracking-tight">Penjanaan Dokumen Cetak</h3>
+                      <span className="hidden px-2.5 py-0.5 text-[11px] font-bold bg-[#007AFF]/10 text-[#007AFF] rounded-md border border-[#007AFF]/20">
+                        A4 Landskap • Auto-Fit 1 Muka Surat ({Math.round(printScale * 100)}%)
                       </span>
                     </div>
                     <p className="hidden text-slate-500 text-xs mt-0.5">
@@ -5141,9 +5992,12 @@ export default function App() {
                   </div>
                   <button
                     onClick={printSchedule}
-                    className="px-5 py-2.5 bg-indigo-600 text-white hover:bg-indigo-700 font-bold rounded-lg shadow-md shadow-indigo-100 flex items-center space-x-2 transition-all"
+                    className="ios-press px-5 py-2.5 bg-[#007AFF] text-white hover:bg-[#0066dd] font-semibold text-sm rounded-[12px] shadow-[0_8px_18px_-6px_rgba(0,122,255,0.45)] flex items-center space-x-2 cursor-pointer"
                   >
-                    <span>🖨️ Muat Turun Jadual (PDF)</span>
+                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M17 17h2a2 2 0 002-2v-4a2 2 0 00-2-2H5a2 2 0 00-2 2v4a2 2 0 002 2h2m2 4h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2zm8-12V5a2 2 0 00-2-2H9a2 2 0 00-2 2v4h10z" />
+                    </svg>
+                    <span>Muat Turun Jadual (PDF)</span>
                   </button>
                 </div>
 
@@ -5159,7 +6013,7 @@ export default function App() {
                   }
 
                   return (
-                    <div className="bg-slate-100 p-4 md:p-6 rounded-2xl border border-slate-200 max-w-full overflow-x-auto custom-scrollbar flex flex-col items-center gap-8">
+                    <div className="bg-slate-200/55 backdrop-blur-sm p-4 md:p-6 rounded-[20px] border border-slate-300/60 max-w-full overflow-x-auto custom-scrollbar flex flex-col items-center gap-8">
                       {classPages.map((pageClasses, pageIndex) => (
                         <div
                           key={pageIndex}
@@ -5293,6 +6147,11 @@ export default function App() {
                                           : null;
                                         const classTeacherName =
                                           classTeacherObj?.name || 'Tiada Guru Kelas';
+                                        const assistantTeacherObj = cls.teacher_id
+                                          ? schoolTeachers.find((t) => t.id === cls.teacher_id)
+                                          : null;
+                                        const assistantTeacherName =
+                                          assistantTeacherObj?.name || '';
                                         const classTotalWaktu = schoolSubjects.reduce(
                                           (sum, subject) => {
                                             const assignment = schoolAssignments.find(
@@ -5359,6 +6218,11 @@ export default function App() {
                                               <span className="text-[0.82em] font-bold text-indigo-600 block leading-tight mt-0.5">
                                                 {classTeacherName}
                                               </span>
+                                              {assistantTeacherName && (
+                                                <span className="text-[0.76em] font-bold text-emerald-700 block leading-tight mt-0.5">
+                                                  Penolong: {assistantTeacherName}
+                                                </span>
+                                              )}
                                             </td>
                                             {schoolSubjects.map((subject) => {
                                               const assignment = schoolAssignments.find(
@@ -5389,6 +6253,11 @@ export default function App() {
                                                   : cls.level === 'Tahap 3'
                                                   ? subject.subject_id || '0'
                                                   : subject.subject || '0';
+                                              const isCombinedSubject =
+                                                getSymmetricPartnerIdsForCell(
+                                                  cls.id,
+                                                  subject.id
+                                                ).length > 0;
 
                                               return (
                                                 <td
@@ -5420,7 +6289,7 @@ export default function App() {
                                                         </span>
                                                       )}
                                                       <span className="text-[0.8em] text-slate-500 font-bold block leading-none mt-0.5">
-                                                        {time} Wkt
+                                                        {time} Wkt{isCombinedSubject ? ' *' : ''}
                                                       </span>
                                                     </>
                                                   ) : (
@@ -5492,14 +6361,14 @@ export default function App() {
             {currentTab === 11 && (
               <div
                 id="section-11"
-                className="tab-content bg-white rounded-2xl shadow-sm border border-slate-200/80 p-6 md:p-8 fade-in"
+                className="tab-content ios-glass-surface rounded-[24px] p-6 md:p-8 fade-in"
               >
                 <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 mb-6">
                   <div>
                     <div className="flex items-center gap-2">
-                      <h3 className="text-xl font-bold text-slate-900">Penjanaan Dokumen Cetak</h3>
-                      <span className="hidden px-2.5 py-0.5 text-[11px] font-bold bg-indigo-50 text-indigo-700 rounded-md border border-indigo-200">
-                        📐 A4 Landskap • Auto-Fit 1 Muka Surat ({Math.round(printScale * 100)}%)
+                      <h3 className="text-xl font-bold text-slate-900 tracking-tight">Penjanaan Dokumen Cetak</h3>
+                      <span className="hidden px-2.5 py-0.5 text-[11px] font-bold bg-[#007AFF]/10 text-[#007AFF] rounded-md border border-[#007AFF]/20">
+                        A4 Landskap • Auto-Fit 1 Muka Surat ({Math.round(printScale * 100)}%)
                       </span>
                     </div>
                     <p className="hidden text-slate-500 text-xs mt-0.5">
@@ -5508,9 +6377,12 @@ export default function App() {
                   </div>
                   <button
                     onClick={printTeacherSchedule}
-                    className="px-5 py-2.5 bg-indigo-600 text-white hover:bg-indigo-700 font-bold rounded-lg shadow-md shadow-indigo-100 flex items-center space-x-2 transition-all"
+                    className="ios-press px-5 py-2.5 bg-[#007AFF] text-white hover:bg-[#0066dd] font-semibold text-sm rounded-[12px] shadow-[0_8px_18px_-6px_rgba(0,122,255,0.45)] flex items-center space-x-2 cursor-pointer"
                   >
-                    <span>🖨️ Muat Turun Jadual (PDF)</span>
+                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M17 17h2a2 2 0 002-2v-4a2 2 0 00-2-2H5a2 2 0 00-2 2v4a2 2 0 002 2h2m2 4h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2zm8-12V5a2 2 0 00-2-2H9a2 2 0 00-2 2v4h10z" />
+                    </svg>
+                    <span>Muat Turun Jadual (PDF)</span>
                   </button>
                 </div>
 
@@ -5529,7 +6401,7 @@ export default function App() {
                     teacherPages[0]?.length || 0;
 
                   return (
-                    <div className="bg-slate-100 p-4 md:p-6 rounded-2xl border border-slate-200 max-w-full overflow-x-auto custom-scrollbar flex flex-col items-center gap-8">
+                    <div className="bg-slate-200/55 backdrop-blur-sm p-4 md:p-6 rounded-[20px] border border-slate-300/60 max-w-full overflow-x-auto custom-scrollbar flex flex-col items-center gap-8">
                       {teacherPages.map((pageTeachers, pageIndex) => (
                         <div
                           key={pageIndex}
@@ -5658,29 +6530,12 @@ export default function App() {
                                             : firstPageTeacherCount > 10
                                             ? 'py-1 px-1'
                                             : 'py-1.5 px-1.5';
-                                        const teacherTotalWaktu = schoolAssignments
-                                          .filter(
-                                            (a) =>
-                                              a.teacher_id === teacher.id ||
-                                              a.role === teacher.id ||
-                                              a.subject === teacher.id
-                                          )
-                                          .reduce((sum, a) => {
-                                            const cls = schoolClasses.find(
-                                              (c) => c.id === a.class_id
-                                            );
-                                            const subj = schoolSubjects.find(
-                                              (s) => s.id === a.subject_id
-                                            );
-                                            if (!cls || !subj) return sum;
-                                            const t =
-                                              cls.level === 'Tahap 1'
-                                                ? parseFloat(subj.role || '0')
-                                                : cls.level === 'Tahap 3'
-                                                ? parseFloat(subj.subject_id || '0')
-                                                : parseFloat(subj.subject || '0');
-                                            return sum + (Number.isFinite(t) ? t : 0);
-                                          }, 0);
+                                        const teacherTotalWaktu = computeTeacherTotalPeriods(
+                                          teacher.id,
+                                          schoolAssignments,
+                                          schoolClasses,
+                                          schoolSubjects
+                                        );
                                         return (
                                           <tr
                                             key={teacher.id}
@@ -5710,31 +6565,19 @@ export default function App() {
                                                       a.role === teacher.id ||
                                                       a.subject === teacher.id)
                                                 );
-                                              const matchedClasses = matchedAssignments
-                                                .map((a) =>
-                                                  schoolClasses.find(
-                                                    (c) => c.id === a.class_id
-                                                  )
-                                                )
-                                                .filter((c): c is DataRecord => Boolean(c));
+                                              const blocks = computeTeacherSubjectBlocks(
+                                                matchedAssignments,
+                                                schoolClasses,
+                                                subject
+                                              );
 
-                                              const totalTime = matchedClasses.reduce(
-                                                (sum, cls) => {
-                                                  const t =
-                                                    cls.level === 'Tahap 1'
-                                                      ? parseFloat(subject.role || '0')
-                                                      : cls.level === 'Tahap 3'
-                                                      ? parseFloat(
-                                                          subject.subject_id || '0'
-                                                        )
-                                                      : parseFloat(subject.subject || '0');
-                                                  return sum + (Number.isFinite(t) ? t : 0);
-                                                },
+                                              const totalTime = blocks.reduce(
+                                                (sum, blk) => sum + blk.periods,
                                                 0
                                               );
 
-                                              const classLabels = matchedClasses.map(
-                                                (c) => c.subject || c.name
+                                              const classLabels = blocks.map(
+                                                (blk) => blk.shortLabel
                                               );
                                               const midIndex = Math.ceil(
                                                 classLabels.length / 2
@@ -5745,7 +6588,7 @@ export default function App() {
                                                   key={subject.id}
                                                   className={`border-r border-slate-900 ${cellPad} text-center bg-white`}
                                                 >
-                                                  {matchedClasses.length > 0 ? (
+                                                  {blocks.length > 0 ? (
                                                     <>
                                                       <span
                                                         className={`font-extrabold text-slate-900 block leading-tight whitespace-nowrap ${
@@ -5843,19 +6686,186 @@ export default function App() {
         </main>
       </div>
 
+      {/* COMBINE MULTIPLE CLASSES MODAL */}
+      {combineModal.isOpen && (() => {
+        const primaryClass = schoolClasses.find((c) => c.id === combineModal.classId);
+        const targetSubject = schoolSubjects.find((s) => s.id === combineModal.subjectId);
+        const otherClasses = schoolClasses.filter((c) => c.id !== combineModal.classId);
+        const primaryAssignment = schoolAssignments.find(
+          (a) => a.class_id === combineModal.classId && a.subject_id === combineModal.subjectId
+        );
+        const primaryHasTeachers = Boolean(
+          primaryAssignment?.teacher_id || primaryAssignment?.role || primaryAssignment?.subject
+        );
+
+        return (
+          <div
+            className="fixed inset-0 bg-slate-950/45 backdrop-blur-lg flex items-center justify-center z-50 p-4"
+            onMouseDown={(e) => {
+              if (e.target === e.currentTarget && !combineModal.isSaving) {
+                setCombineModal((prev) => ({ ...prev, isOpen: false }));
+              }
+            }}
+          >
+            <div className="ios-glass-modal rounded-[28px] max-w-lg w-full overflow-hidden fade-in">
+              <div className="p-6 border-b border-slate-200/60">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-center gap-3">
+                    <span className="w-10 h-10 rounded-[14px] bg-amber-500/15 text-amber-700 font-extrabold text-xl flex items-center justify-center shrink-0">
+                      *
+                    </span>
+                    <div>
+                      <h4 className="text-lg font-bold text-slate-900 tracking-tight">
+                        Gabung Kelas (Waktu Sama)
+                      </h4>
+                      <p className="text-xs font-semibold text-[#007AFF] mt-0.5 uppercase">
+                        {primaryClass?.name || '-'} • {targetSubject?.name || '-'}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={combineModal.isSaving}
+                    onClick={() => setCombineModal((prev) => ({ ...prev, isOpen: false }))}
+                    className="ios-press w-8 h-8 rounded-full bg-slate-200/70 hover:bg-slate-200 text-slate-500 font-bold text-xs flex items-center justify-center cursor-pointer"
+                  >
+                    ✕
+                  </button>
+                </div>
+                <p className="text-xs text-slate-600 leading-relaxed mt-3">
+                  Pilih kelas lain yang digabungkan bersama{' '}
+                  <strong className="text-slate-900">{primaryClass?.name}</strong> bagi mata
+                  pelajaran <strong className="text-slate-900">{targetSubject?.name}</strong>{' '}
+                  dalam waktu mengajar yang sama. Beban waktu guru hanya akan dikira{' '}
+                  <strong className="text-amber-700">satu set waktu sahaja</strong>.
+                </p>
+              </div>
+
+              <div className="p-6 max-h-[55vh] overflow-y-auto custom-scrollbar space-y-3">
+                {otherClasses.length === 0 ? (
+                  <p className="text-xs text-slate-400 text-center py-6">
+                    Tiada kelas lain berdaftar untuk digabungkan.
+                  </p>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    {otherClasses.map((otherCls) => {
+                      const isChecked = combineModal.selectedPartnerIds.includes(otherCls.id);
+                      const partnerAssign = schoolAssignments.find(
+                        (a) =>
+                          a.class_id === otherCls.id && a.subject_id === combineModal.subjectId
+                      );
+                      const partnerTeachers = [
+                        partnerAssign?.teacher_id,
+                        partnerAssign?.role,
+                        partnerAssign?.subject,
+                      ]
+                        .map((tid) => schoolTeachers.find((t) => t.id === tid))
+                        .filter((t): t is DataRecord => Boolean(t))
+                        .map((t) => t.subject || t.name);
+
+                      return (
+                        <label
+                          key={otherCls.id}
+                          className={`flex items-start gap-2.5 p-3 rounded-[14px] border cursor-pointer transition-all ${
+                            isChecked
+                              ? 'bg-amber-500/12 border-amber-500/50'
+                              : 'bg-white/65 border-slate-200/80 hover:border-slate-300'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onChange={(e) => {
+                              const checked = e.target.checked;
+                              setCombineModal((prev) => ({
+                                ...prev,
+                                selectedPartnerIds: checked
+                                  ? [...prev.selectedPartnerIds, otherCls.id]
+                                  : prev.selectedPartnerIds.filter((id) => id !== otherCls.id),
+                              }));
+                            }}
+                            className="mt-0.5 h-4 w-4 rounded border-slate-300 text-amber-600 focus:ring-amber-500"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <p className="text-xs font-bold text-slate-900 uppercase truncate">
+                              {otherCls.name}
+                            </p>
+                            <p className="text-[11px] font-medium text-slate-500 truncate mt-0.5">
+                              {partnerTeachers.length > 0
+                                ? `Guru: ${partnerTeachers.join(' + ')}`
+                                : 'Belum ada guru'}
+                            </p>
+                          </div>
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {primaryHasTeachers && (
+                  <label className="flex items-center gap-2 pt-2 text-xs text-slate-700 font-semibold cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={combineModal.copyTeachersToEmptyPartners}
+                      onChange={(e) =>
+                        setCombineModal((prev) => ({
+                          ...prev,
+                          copyTeachersToEmptyPartners: e.target.checked,
+                        }))
+                      }
+                      className="h-4 w-4 rounded border-slate-300 text-[#007AFF] focus:ring-[#007AFF]"
+                    />
+                    <span>Salin guru semasa ke kelas gabungan yang belum ditetapkan guru</span>
+                  </label>
+                )}
+              </div>
+
+              <div className="bg-slate-100/75 px-6 py-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-200/60">
+                <button
+                  type="button"
+                  disabled={combineModal.isSaving}
+                  onClick={() => saveCombineClasses([])}
+                  className="ios-press px-3.5 py-2 bg-rose-500/10 hover:bg-rose-500/18 text-rose-600 rounded-[12px] text-xs font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  Kosongkan Gabungan
+                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={combineModal.isSaving}
+                    onClick={() => setCombineModal((prev) => ({ ...prev, isOpen: false }))}
+                    className="ios-press px-4 py-2 bg-slate-200/80 text-slate-700 hover:bg-slate-200 rounded-[12px] text-xs font-semibold cursor-pointer disabled:opacity-50"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="button"
+                    disabled={combineModal.isSaving}
+                    onClick={() => saveCombineClasses()}
+                    className="ios-press px-4 py-2 bg-amber-600 text-white hover:bg-amber-700 rounded-[12px] text-xs font-semibold shadow-sm cursor-pointer disabled:opacity-50"
+                  >
+                    {combineModal.isSaving ? 'Menyimpan...' : 'Simpan Gabungan'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
       {/* CUSTOM MODAL OVERLAY (SAVES PREVENTING WINDOW ALERTS) */}
       {modal.isOpen && (
         <div
           id="custom-modal-overlay"
-          className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center z-50"
+          className="fixed inset-0 bg-slate-950/45 backdrop-blur-lg flex items-center justify-center z-50 p-4"
         >
-          <div className="bg-white rounded-2xl shadow-xl border border-slate-200 max-w-md w-full mx-4 overflow-hidden fade-in">
+          <div className="ios-glass-modal rounded-[28px] max-w-md w-full overflow-hidden fade-in">
             <div className="p-6">
-              <div className="flex items-center space-x-3 text-indigo-600 mb-4">
-                <span id="modal-icon" className="text-3xl">
+              <div className="flex items-center space-x-3 text-[#007AFF] mb-3.5">
+                <span id="modal-icon" className="text-2xl">
                   {modal.icon}
                 </span>
-                <h4 id="modal-title" className="text-lg font-bold text-slate-900">
+                <h4 id="modal-title" className="text-lg font-bold text-slate-900 tracking-tight">
                   {modal.title}
                 </h4>
               </div>
@@ -5866,7 +6876,7 @@ export default function App() {
               {/* Input password field dynamically toggled */}
               {modal.showPasswordPrompt && (
                 <div id="modal-input-wrapper" className="mt-4">
-                  <label className="block text-xs font-bold text-slate-600 uppercase tracking-wider mb-2">
+                  <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1.5">
                     {modal.passwordLabel || 'Kata Laluan Pentadbir'}
                   </label>
                   <input
@@ -5879,28 +6889,28 @@ export default function App() {
                       if (e.key === 'Enter') handleModalConfirm();
                     }}
                     placeholder="Masukkan kata laluan"
-                    className="w-full px-4 py-2.5 border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 focus:outline-none transition-all"
+                    className="w-full px-3.5 py-2.5 bg-white/90 border border-slate-200/90 rounded-[12px] focus:ring-4 focus:ring-[#007AFF]/15 focus:border-[#007AFF] focus:outline-none transition-all text-sm"
                   />
                   {modalPasswordError && (
-                    <p id="modal-error-text" className="text-rose-600 text-xs font-bold mt-2">
-                      ❌ Kata laluan salah. Sila cuba lagi.
+                    <p id="modal-error-text" className="text-rose-600 text-xs font-semibold mt-2">
+                      Kata laluan salah. Sila cuba lagi.
                     </p>
                   )}
                 </div>
               )}
             </div>
-            <div className="bg-slate-50 px-6 py-4 flex justify-end space-x-3 border-t border-slate-100">
+            <div className="bg-slate-100/75 px-6 py-4 flex justify-end space-x-2.5 border-t border-slate-200/60">
               <button
                 id="modal-cancel-btn"
                 onClick={() => setModal((prev) => ({ ...prev, isOpen: false }))}
-                className="px-4 py-2 bg-slate-200 text-slate-700 hover:bg-slate-300 rounded-lg text-xs font-bold transition-all"
+                className="ios-press px-4 py-2 bg-slate-200/80 text-slate-700 hover:bg-slate-200 rounded-[12px] text-xs font-semibold cursor-pointer"
               >
                 Batal
               </button>
               <button
                 id="modal-confirm-btn"
                 onClick={handleModalConfirm}
-                className="px-4 py-2 bg-indigo-600 text-white hover:bg-indigo-700 rounded-lg text-xs font-bold transition-all"
+                className="ios-press px-4 py-2 bg-[#007AFF] text-white hover:bg-[#0066dd] rounded-[12px] text-xs font-semibold shadow-sm cursor-pointer"
               >
                 {modal.confirmText}
               </button>
@@ -5911,11 +6921,11 @@ export default function App() {
 
       {/* PDF Generation Spinner */}
       {isGeneratingPdf && (
-        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center z-50">
-          <div className="bg-white rounded-2xl p-6 text-center space-y-3 shadow-xl border max-w-xs mx-4">
-            <span className="text-5xl block animate-bounce">⏳</span>
-            <h4 className="font-bold text-slate-800">Menjana Dokumen Cetak...</h4>
-            <p className="text-slate-500 text-xs">
+        <div className="fixed inset-0 bg-slate-950/45 backdrop-blur-lg flex items-center justify-center z-50 p-4">
+          <div className="ios-glass-modal rounded-[28px] p-7 text-center space-y-3 max-w-xs w-full fade-in">
+            <div className="w-11 h-11 mx-auto rounded-full border-[3px] border-[#007AFF]/20 border-t-[#007AFF] animate-spin"></div>
+            <h4 className="font-bold text-slate-900 tracking-tight">Menjana Dokumen Cetak...</h4>
+            <p className="text-slate-500 text-xs leading-relaxed">
               Sila tunggu seketika semasa format PDF dijana.
             </p>
           </div>
@@ -5934,21 +6944,33 @@ export default function App() {
         onInjectDemo={injectDemoData}
       />
 
-      {/* Toast Notifications */}
+      {/* Toast Notifications (Dynamic Island Frosted Style) */}
       {toasts.map((toast) => (
         <div
           key={toast.id}
           style={{
             opacity: toast.visible ? 1 : 0,
-            transform: toast.visible ? 'translateY(0)' : 'translateY(8px)',
+            transform: toast.visible ? 'translateY(0)' : 'translateY(-8px)',
           }}
-          className={`fixed top-6 right-6 px-5 py-3.5 rounded-xl text-white font-extrabold z-[60] text-xs shadow-xl flex items-center space-x-2 border transition-all duration-300 ${
-            toast.type === 'success'
-              ? 'bg-emerald-600 border-emerald-500'
-              : 'bg-rose-600 border-rose-500'
-          }`}
+          className="fixed top-5 right-5 px-4 py-3 rounded-[18px] bg-slate-900/90 backdrop-blur-xl text-white font-semibold z-[60] text-xs shadow-[0_16px_36px_-10px_rgba(15,23,42,0.45)] flex items-center space-x-2.5 border border-white/15 transition-all duration-200"
         >
-          <span>{toast.type === 'success' ? '✅' : '⚠️'}</span>
+          <span
+            className={`w-5 h-5 rounded-full flex items-center justify-center shrink-0 ${
+              toast.type === 'success'
+                ? 'bg-emerald-500/20 text-emerald-400'
+                : 'bg-rose-500/20 text-rose-400'
+            }`}
+          >
+            {toast.type === 'success' ? (
+              <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M5 13l4 4L19 7" />
+              </svg>
+            ) : (
+              <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
+              </svg>
+            )}
+          </span>
           <span>{toast.message}</span>
         </div>
       ))}

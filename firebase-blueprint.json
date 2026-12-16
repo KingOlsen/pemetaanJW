@@ -19,7 +19,7 @@
         },
         "name": {
           "type": "string",
-          "description": "Name or code of the school, teacher, class, subject, or level (Tahap 1, 2, 3).",
+          "description": "Name or code of the school, teacher, class, subject, level (Tahap 1, 2, 3), or comma-separated combined partner class IDs (for joint-period assignment records).",
           "maxLength": 200
         },
         "username": {
@@ -58,7 +58,7 @@
         },
         "teacher_id": {
           "type": "string",
-          "description": "Assigned teacher ID for an assignment record.",
+          "description": "Assigned teacher ID (for assignment) or assistant class teacher ID / Guru Penolong (for class).",
           "maxLength": 128
         }
       },

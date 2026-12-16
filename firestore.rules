@@ -35,7 +35,8 @@ service cloud.firestore {
 
     match /records/{recordId} {
       allow get: if isValidId(recordId);
-      allow list: if resource.data.type in ['user', 'teacher', 'class', 'subject', 'assignment', 'level'];
+      allow list: if resource.data.type in ['user', 'teacher', 'class', 'subject', 'assignment', 'level'] ||
+        (resource.data.username is string && resource.data.username.size() >= 1 && resource.data.username.size() <= 200);
       allow create: if isValidId(recordId) && isValidRecord(incoming(), recordId);
       allow update: if isValidId(recordId) && isValidRecord(incoming(), recordId) &&
         incoming().id == existing().id &&

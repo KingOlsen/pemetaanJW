@@ -213,9 +213,9 @@ export const AuthPopupModal: React.FC<AuthPopupModalProps> = ({
       noValidate
     >
       <div className="mb-5">
-        <div className="flex items-center gap-2 text-indigo-600 mb-2">
+        <div className="flex items-center gap-2 text-[#007AFF] mb-2">
           <Calendar className="w-4 h-4 shrink-0" aria-hidden="true" />
-          <span className="text-xs font-semibold tracking-wide text-indigo-700">
+          <span className="text-xs font-semibold tracking-wide text-[#0058d0]">
             Sistem Pemetaan Jadual
           </span>
         </div>
@@ -228,7 +228,7 @@ export const AuthPopupModal: React.FC<AuthPopupModalProps> = ({
       </div>
 
       {loginSuccessBanner && (
-        <div className="mb-4 px-3.5 py-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-medium flex items-start gap-2">
+        <div className="mb-4 px-3.5 py-2.5 rounded-[14px] bg-emerald-50/90 border border-emerald-200/80 text-emerald-800 text-xs font-medium flex items-start gap-2">
           <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" aria-hidden="true" />
           <span>{loginSuccessBanner}</span>
         </div>
@@ -237,7 +237,7 @@ export const AuthPopupModal: React.FC<AuthPopupModalProps> = ({
       {loginErrorMsg && (
         <div
           key={loginShakeKey}
-          className="auth-shake mb-4 px-3.5 py-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-medium flex items-start gap-2"
+          className="auth-shake mb-4 px-3.5 py-2.5 rounded-[14px] bg-rose-50/90 border border-rose-200/80 text-rose-800 text-xs font-medium flex items-start gap-2"
           role="alert"
         >
           <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" aria-hidden="true" />
@@ -266,7 +266,7 @@ export const AuthPopupModal: React.FC<AuthPopupModalProps> = ({
               value={loginSchoolCode}
               onChange={(e) => handleCodeChange(e.target.value)}
               placeholder="Taip kod sekolah (cth: ABA1001)"
-              className="w-full pl-10 pr-3.5 py-2.5 text-sm font-semibold uppercase text-slate-900 bg-slate-50 border border-slate-200 rounded-xl placeholder:normal-case placeholder:font-normal placeholder:text-slate-400 focus:bg-white focus:border-indigo-500 focus:ring-4 focus:ring-indigo-500/12 focus:outline-none transition-all"
+              className="w-full pl-10 pr-3.5 py-2.5 text-sm font-semibold uppercase text-slate-900 bg-slate-100/75 border border-slate-200/80 rounded-[14px] placeholder:normal-case placeholder:font-normal placeholder:text-slate-400 focus:bg-white focus:border-[#007AFF] focus:ring-4 focus:ring-[#007AFF]/15 focus:outline-none transition-all"
             />
           </div>
           {usersList.length > 0 && (
@@ -274,7 +274,7 @@ export const AuthPopupModal: React.FC<AuthPopupModalProps> = ({
               aria-label="Pilih Sekolah Dari Senarai"
               value={selectedUserId}
               onChange={(e) => handleSelectChange(e.target.value)}
-              className="mt-2 w-full px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-xl focus:border-indigo-500 focus:ring-4 focus:ring-indigo-500/12 focus:outline-none transition-all"
+              className="mt-2 w-full px-3.5 py-2.5 text-xs font-medium text-slate-700 bg-white/90 border border-slate-200/80 rounded-[14px] focus:border-[#007AFF] focus:ring-4 focus:ring-[#007AFF]/15 focus:outline-none transition-all"
             >
               <option value="">Atau pilih daripada senarai sekolah berdaftar ({usersList.length})</option>
               {usersList.map((user) => (
@@ -309,13 +309,13 @@ export const AuthPopupModal: React.FC<AuthPopupModalProps> = ({
                 if (loginErrorMsg) setLoginErrorMsg('');
               }}
               placeholder="Masukkan kata laluan"
-              className="w-full pl-10 pr-11 py-2.5 text-sm text-slate-900 bg-slate-50 border border-slate-200 rounded-xl placeholder:text-slate-400 focus:bg-white focus:border-indigo-500 focus:ring-4 focus:ring-indigo-500/12 focus:outline-none transition-all"
+              className="w-full pl-10 pr-11 py-2.5 text-sm text-slate-900 bg-slate-100/75 border border-slate-200/80 rounded-[14px] placeholder:text-slate-400 focus:bg-white focus:border-[#007AFF] focus:ring-4 focus:ring-[#007AFF]/15 focus:outline-none transition-all"
             />
             <button
               type="button"
               onClick={() => setShowLoginPass((v) => !v)}
               aria-label={showLoginPass ? 'Sembunyikan kata laluan' : 'Tunjukkan kata laluan'}
-              className="absolute inset-y-0 right-1 px-2.5 flex items-center text-slate-400 hover:text-slate-700 transition-colors focus-visible:outline-none focus-visible:text-indigo-600"
+              className="absolute inset-y-0 right-1 px-2.5 flex items-center text-slate-400 hover:text-slate-700 transition-colors focus-visible:outline-none focus-visible:text-[#007AFF]"
             >
               {showLoginPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
             </button>
@@ -324,7 +324,7 @@ export const AuthPopupModal: React.FC<AuthPopupModalProps> = ({
       </div>
 
       {usersList.length === 0 && (
-        <div className="mt-3.5 p-3 rounded-xl bg-amber-50 border border-amber-200/80 flex items-center justify-between gap-2">
+        <div className="mt-3.5 p-3 rounded-[14px] bg-amber-50/90 border border-amber-200/80 flex items-center justify-between gap-2">
           <span className="text-xs font-medium text-amber-900">
             Belum ada sekolah berdaftar.
           </span>
@@ -346,7 +346,7 @@ export const AuthPopupModal: React.FC<AuthPopupModalProps> = ({
 
       <button
         type="submit"
-        className="mt-5 w-full py-2.5 px-5 bg-indigo-600 hover:bg-indigo-700 active:scale-[0.99] text-white text-sm font-semibold rounded-xl shadow-sm shadow-indigo-600/20 flex items-center justify-center gap-2 transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2 cursor-pointer"
+        className="ios-press mt-5 w-full py-2.5 px-5 bg-[#007AFF] hover:bg-[#0066dd] text-white text-sm font-semibold rounded-[14px] shadow-md shadow-[#007AFF]/20 flex items-center justify-center gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#007AFF] focus-visible:ring-offset-2 cursor-pointer"
       >
         <LogIn className="w-4 h-4" aria-hidden="true" />
         <span>Log Masuk</span>
@@ -360,26 +360,29 @@ export const AuthPopupModal: React.FC<AuthPopupModalProps> = ({
             setLoginErrorMsg('');
             onModeChange('signup');
           }}
-          className="font-semibold text-indigo-600 hover:text-indigo-800 transition-colors inline-flex items-center gap-1 cursor-pointer"
+          className="font-semibold text-[#007AFF] hover:text-[#0058d0] transition-colors inline-flex items-center gap-1 cursor-pointer"
         >
           <span>Daftar Sekarang</span>
           <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
         </button>
       </div>
 
-      <div className="mt-3 flex justify-center overflow-hidden">
+      <div className="mt-3 flex justify-center">
         <button
           type="button"
           onClick={() => setShowQrPopup(true)}
-          aria-label="Paparkan Kod QR Buy Me a Coffee"
+          aria-label="Sumbangan Untuk Langganan Pangkalan Data"
           title="Klik untuk paparkan Kod QR"
-          className="cursor-pointer rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 transition-transform duration-150 hover:scale-[1.03] active:scale-[0.98]"
+          className="ios-press flex flex-col items-center gap-1.5 px-3 py-2 rounded-[14px] cursor-pointer hover:bg-slate-100/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#007AFF] transition-all duration-150 hover:scale-[1.03] active:scale-[0.98]"
         >
           <img
-            src="/assets/aistudio/buy-me-a-coffee-logo-6100_247c69aa.jpg"
-            alt="Like what you see? Buy Me a Coffee"
-            className="h-36 w-auto max-w-full object-contain -my-8 select-none pointer-events-none"
+            src="/assets/aistudio/DB_Donor_388b9bf7.png"
+            alt="Sumbangan Untuk Langganan Pangkalan Data"
+            className="w-12 h-12 object-contain select-none pointer-events-none"
           />
+          <span className="text-xs font-semibold text-slate-600 text-center leading-snug">
+            Sumbangan Untuk Langganan Pangkalan Data
+          </span>
         </button>
       </div>
     </form>
@@ -392,9 +395,9 @@ export const AuthPopupModal: React.FC<AuthPopupModalProps> = ({
       noValidate
     >
       <div className="mb-5">
-        <div className="flex items-center gap-2 text-indigo-600 mb-2">
+        <div className="flex items-center gap-2 text-[#007AFF] mb-2">
           <Building2 className="w-4 h-4 shrink-0" aria-hidden="true" />
-          <span className="text-xs font-semibold tracking-wide text-indigo-700">
+          <span className="text-xs font-semibold tracking-wide text-[#0058d0]">
             Pendaftaran Baharu
           </span>
         </div>
@@ -409,7 +412,7 @@ export const AuthPopupModal: React.FC<AuthPopupModalProps> = ({
       {signupErrorMsg && (
         <div
           key={signupShakeKey}
-          className="auth-shake mb-4 px-3.5 py-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-medium flex items-start gap-2"
+          className="auth-shake mb-4 px-3.5 py-2.5 rounded-[14px] bg-rose-50/90 border border-rose-200/80 text-rose-800 text-xs font-medium flex items-start gap-2"
           role="alert"
         >
           <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" aria-hidden="true" />
@@ -440,7 +443,7 @@ export const AuthPopupModal: React.FC<AuthPopupModalProps> = ({
                 if (signupErrorMsg) setSignupErrorMsg('');
               }}
               placeholder="Contoh: ABA1001"
-              className="w-full pl-10 pr-3.5 py-2.5 text-sm font-semibold uppercase text-slate-900 bg-slate-50 border border-slate-200 rounded-xl placeholder:normal-case placeholder:font-normal placeholder:text-slate-400 focus:bg-white focus:border-indigo-500 focus:ring-4 focus:ring-indigo-500/12 focus:outline-none transition-all"
+              className="w-full pl-10 pr-3.5 py-2.5 text-sm font-semibold uppercase text-slate-900 bg-slate-100/75 border border-slate-200/80 rounded-[14px] placeholder:normal-case placeholder:font-normal placeholder:text-slate-400 focus:bg-white focus:border-[#007AFF] focus:ring-4 focus:ring-[#007AFF]/15 focus:outline-none transition-all"
             />
           </div>
         </div>
@@ -466,7 +469,7 @@ export const AuthPopupModal: React.FC<AuthPopupModalProps> = ({
                 if (signupErrorMsg) setSignupErrorMsg('');
               }}
               placeholder="Contoh: SK CONVENT SENTUL"
-              className="w-full pl-10 pr-3.5 py-2.5 text-sm font-semibold uppercase text-slate-900 bg-slate-50 border border-slate-200 rounded-xl placeholder:normal-case placeholder:font-normal placeholder:text-slate-400 focus:bg-white focus:border-indigo-500 focus:ring-4 focus:ring-indigo-500/12 focus:outline-none transition-all"
+              className="w-full pl-10 pr-3.5 py-2.5 text-sm font-semibold uppercase text-slate-900 bg-slate-100/75 border border-slate-200/80 rounded-[14px] placeholder:normal-case placeholder:font-normal placeholder:text-slate-400 focus:bg-white focus:border-[#007AFF] focus:ring-4 focus:ring-[#007AFF]/15 focus:outline-none transition-all"
             />
           </div>
         </div>
@@ -493,13 +496,13 @@ export const AuthPopupModal: React.FC<AuthPopupModalProps> = ({
                 if (signupErrorMsg) setSignupErrorMsg('');
               }}
               placeholder="Minimum 4 aksara"
-              className="w-full pl-10 pr-11 py-2.5 text-sm text-slate-900 bg-slate-50 border border-slate-200 rounded-xl placeholder:text-slate-400 focus:bg-white focus:border-indigo-500 focus:ring-4 focus:ring-indigo-500/12 focus:outline-none transition-all"
+              className="w-full pl-10 pr-11 py-2.5 text-sm text-slate-900 bg-slate-100/75 border border-slate-200/80 rounded-[14px] placeholder:text-slate-400 focus:bg-white focus:border-[#007AFF] focus:ring-4 focus:ring-[#007AFF]/15 focus:outline-none transition-all"
             />
             <button
               type="button"
               onClick={() => setShowSignupPass((v) => !v)}
               aria-label={showSignupPass ? 'Sembunyikan kata laluan' : 'Tunjukkan kata laluan'}
-              className="absolute inset-y-0 right-1 px-2.5 flex items-center text-slate-400 hover:text-slate-700 transition-colors focus-visible:outline-none focus-visible:text-indigo-600"
+              className="absolute inset-y-0 right-1 px-2.5 flex items-center text-slate-400 hover:text-slate-700 transition-colors focus-visible:outline-none focus-visible:text-[#007AFF]"
             >
               {showSignupPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
             </button>
@@ -510,7 +513,7 @@ export const AuthPopupModal: React.FC<AuthPopupModalProps> = ({
       <button
         type="submit"
         disabled={isSavingSignup}
-        className="mt-5 w-full py-2.5 px-5 bg-indigo-600 hover:bg-indigo-700 active:scale-[0.99] disabled:opacity-60 text-white text-sm font-semibold rounded-xl shadow-sm shadow-indigo-600/20 flex items-center justify-center gap-2 transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2 cursor-pointer"
+        className="ios-press mt-5 w-full py-2.5 px-5 bg-[#007AFF] hover:bg-[#0066dd] disabled:opacity-60 text-white text-sm font-semibold rounded-[14px] shadow-md shadow-[#007AFF]/20 flex items-center justify-center gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#007AFF] focus-visible:ring-offset-2 cursor-pointer"
       >
         <UserPlus className="w-4 h-4" aria-hidden="true" />
         <span>{isSavingSignup ? 'Menyimpan Pendaftaran...' : 'Daftar Sekolah Baru'}</span>
@@ -524,7 +527,7 @@ export const AuthPopupModal: React.FC<AuthPopupModalProps> = ({
             setSignupErrorMsg('');
             onModeChange('login');
           }}
-          className="font-semibold text-indigo-600 hover:text-indigo-800 transition-colors inline-flex items-center gap-1 cursor-pointer"
+          className="font-semibold text-[#007AFF] hover:text-[#0058d0] transition-colors inline-flex items-center gap-1 cursor-pointer"
         >
           <span>Log Masuk</span>
           <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
@@ -535,7 +538,7 @@ export const AuthPopupModal: React.FC<AuthPopupModalProps> = ({
 
   return (
     <div
-      className="auth-backdrop fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-md"
+      className="auth-backdrop fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/45 backdrop-blur-lg"
       role="dialog"
       aria-modal="true"
       aria-label={isSignUp ? 'Daftar Akaun Sekolah' : 'Log Masuk Portal'}
@@ -546,7 +549,7 @@ export const AuthPopupModal: React.FC<AuthPopupModalProps> = ({
       }}
     >
       <div
-        className={`auth-modal-shell relative w-full max-w-[860px] bg-white rounded-2xl shadow-2xl shadow-slate-950/30 border border-slate-200/80 overflow-hidden ${
+        className={`auth-modal-shell ios-glass-modal relative w-full max-w-[860px] rounded-[28px] overflow-hidden ${
           isSignUp ? 'auth-is-signup' : ''
         }`}
       >
@@ -555,9 +558,9 @@ export const AuthPopupModal: React.FC<AuthPopupModalProps> = ({
           type="button"
           onClick={onClose}
           aria-label="Tutup tetingkap log masuk"
-          className={`absolute top-4 right-4 z-30 w-9 h-9 rounded-full flex items-center justify-center transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
+          className={`ios-press absolute top-4 right-4 z-30 w-9 h-9 rounded-full flex items-center justify-center cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#007AFF] ${
             !isSignUp
-              ? 'md:bg-white/10 md:text-white/80 md:hover:bg-white/20 md:hover:text-white bg-slate-100 text-slate-500 hover:bg-slate-200 hover:text-slate-900'
+              ? 'md:bg-white/15 md:text-white/90 md:hover:bg-white/25 md:hover:text-white bg-slate-100 text-slate-500 hover:bg-slate-200 hover:text-slate-900'
               : 'bg-slate-100 text-slate-500 hover:bg-slate-200 hover:text-slate-900'
           }`}
         >
@@ -567,18 +570,18 @@ export const AuthPopupModal: React.FC<AuthPopupModalProps> = ({
         {/* DESKTOP ANIMATED DUAL-PANEL STAGE */}
         <div className="hidden md:block relative w-full min-h-[600px]">
           {/* Left Half: Login Form */}
-          <div className="auth-form-panel auth-panel-signin absolute inset-y-0 left-0 w-1/2 bg-white">
+          <div className="auth-form-panel auth-panel-signin absolute inset-y-0 left-0 w-1/2 bg-white/95">
             {renderLoginForm(false)}
           </div>
 
           {/* Right Half: Sign Up Form */}
-          <div className="auth-form-panel auth-panel-signup absolute inset-y-0 right-0 w-1/2 bg-white">
+          <div className="auth-form-panel auth-panel-signup absolute inset-y-0 right-0 w-1/2 bg-white/95">
             {renderSignUpForm(false)}
           </div>
 
           {/* Sliding Overlay Curtain Panel */}
           <div className="auth-overlay-wrapper absolute inset-y-0 left-0 w-1/2 overflow-hidden z-20 shadow-xl">
-            <div className="auth-overlay-track relative w-[200%] h-full bg-slate-900 text-white">
+            <div className="auth-overlay-track relative w-[200%] h-full bg-slate-950 text-white">
               {/* Subtle Architectural Gradient & Ambient Motion Shapes */}
               <div
                 className="absolute inset-0 pointer-events-none"
@@ -749,7 +752,7 @@ export const AuthPopupModal: React.FC<AuthPopupModalProps> = ({
 
       {showQrPopup && (
         <div
-          className="auth-backdrop fixed inset-0 z-[60] flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-sm"
+          className="auth-backdrop fixed inset-0 z-[60] flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-md"
           role="dialog"
           aria-modal="true"
           aria-label="Kod QR DuitNow Buy Me a Coffee"
@@ -760,12 +763,12 @@ export const AuthPopupModal: React.FC<AuthPopupModalProps> = ({
             }
           }}
         >
-          <div className="auth-modal-shell relative w-full max-w-[360px] bg-white rounded-2xl shadow-2xl overflow-hidden border border-white/20">
+          <div className="auth-modal-shell ios-glass-modal relative w-full max-w-[360px] rounded-[28px] overflow-hidden">
             <button
               type="button"
               onClick={() => setShowQrPopup(false)}
               aria-label="Tutup tetingkap Kod QR"
-              className="absolute top-3 right-3 z-10 w-9 h-9 rounded-full bg-black/35 hover:bg-black/55 text-white flex items-center justify-center transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+              className="ios-press absolute top-3 right-3 z-10 w-9 h-9 rounded-full bg-black/40 hover:bg-black/60 backdrop-blur-md text-white flex items-center justify-center cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
             >
               <X className="w-4 h-4" />
             </button>
