@@ -60,6 +60,11 @@
           "type": "string",
           "description": "Assigned teacher ID (for assignment) or assistant class teacher ID / Guru Penolong (for class).",
           "maxLength": 128
+        },
+        "lastLogin": {
+          "type": "string",
+          "description": "ISO 8601 date-time string of the school user's last login.",
+          "maxLength": 64
         }
       },
       "required": ["id", "type"]

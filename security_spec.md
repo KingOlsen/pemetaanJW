@@ -3,8 +3,8 @@
 ## 1. Data Invariants
 1. Every document in `/records/{recordId}` must have a valid alphanumeric/hyphen/underscore ID (`^[a-zA-Z0-9_\-]+$`, max 128 chars) and `incoming().id == recordId`.
 2. Every record must specify a valid `type` in `['user', 'teacher', 'class', 'subject', 'assignment']`.
-3. Only allowed schema keys (`id`, `type`, `name`, `username`, `role`, `subject`, `maxHours`, `level`, `class_id`, `subject_id`, `teacher_id`) may be present; shadow/ghost fields are strictly rejected.
-4. String fields (`name`, `username`, `role`, `subject`, `class_id`, `subject_id`, `teacher_id`) are strictly bounded in length (`<= 200` or `<= 128`).
+3. Only allowed schema keys (`id`, `type`, `name`, `username`, `role`, `subject`, `maxHours`, `level`, `class_id`, `subject_id`, `teacher_id`, `lastLogin`) may be present; shadow/ghost fields are strictly rejected.
+4. String fields (`name`, `username`, `role`, `subject`, `class_id`, `subject_id`, `teacher_id`, `lastLogin`) are strictly bounded in length (`<= 200`, `<= 128`, or `<= 64`).
 5. Numeric field `maxHours` (when present) must be an integer/number between 1 and 100.
 
 ## 2. The "Dirty Dozen" Payloads

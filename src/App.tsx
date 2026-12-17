@@ -12,6 +12,7 @@ import {
   getDocs,
   query,
   setDoc,
+  updateDoc,
   where,
   writeBatch,
 } from 'firebase/firestore';
@@ -30,6 +31,7 @@ interface DataRecord {
   class_id?: string;
   subject_id?: string;
   teacher_id?: string;
+  lastLogin?: string;
 }
 
 interface ModalConfig {
@@ -134,8 +136,27 @@ function sanitizeRecord(item: DataRecord): DataRecord {
   if (item.class_id !== undefined) clean.class_id = String(item.class_id).slice(0, 128);
   if (item.subject_id !== undefined) clean.subject_id = String(item.subject_id).slice(0, 128);
   if (item.teacher_id !== undefined) clean.teacher_id = String(item.teacher_id).slice(0, 128);
+  if (item.lastLogin !== undefined) clean.lastLogin = String(item.lastLogin).slice(0, 64);
 
   return clean;
+}
+
+function formatLastLogin(iso?: string): string {
+  if (!iso) return 'Belum pernah log masuk';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return 'Belum pernah log masuk';
+  try {
+    return date.toLocaleString('ms-MY', {
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true,
+    });
+  } catch {
+    return date.toISOString();
+  }
 }
 
 function parseCombinedClassIds(raw?: string): string[] {
@@ -787,6 +808,31 @@ export default function App() {
     switchTab(tabNumber);
   };
 
+  const recordUserLogin = (user: DataRecord): DataRecord => {
+    const lastLogin = new Date().toISOString().slice(0, 64);
+    const updatedUser: DataRecord = { ...user, lastLogin };
+
+    setAllData((prev) => {
+      const next = prev.map((d) => (d.id === updatedUser.id ? updatedUser : d));
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+      return next;
+    });
+
+    void updateDoc(doc(db, RECORDS_COLLECTION, updatedUser.id), { lastLogin }).catch((error) => {
+      try {
+        handleFirestoreError(
+          error,
+          OperationType.UPDATE,
+          `${RECORDS_COLLECTION}/${updatedUser.id}`
+        );
+      } catch {
+        // Non-blocking: local state/storage already holds updated lastLogin
+      }
+    });
+
+    return updatedUser;
+  };
+
   const handlePopupLogin = ({
     selectedUserId: popupSelectedId,
     schoolCode,
@@ -838,9 +884,10 @@ export default function App() {
       };
     }
 
-    setCurrentUser(user);
-    setSelectedUserId(user.id);
-    setLoginSchoolCode(user.name || '');
+    const loggedInUser = recordUserLogin(user);
+    setCurrentUser(loggedInUser);
+    setSelectedUserId(loggedInUser.id);
+    setLoginSchoolCode(loggedInUser.name || '');
     setLoginPassword('');
     setLoginError(false);
     setAuthPopupOpen(false);
@@ -933,9 +980,10 @@ export default function App() {
       return;
     }
 
-    setCurrentUser(user);
-    setSelectedUserId(user.id);
-    setLoginSchoolCode(user.name || '');
+    const loggedInUser = recordUserLogin(user);
+    setCurrentUser(loggedInUser);
+    setSelectedUserId(loggedInUser.id);
+    setLoginSchoolCode(loggedInUser.name || '');
     setLoginPassword('');
     setAuthPopupOpen(false);
     showMessage('🔑 Log masuk berjaya!', 'success');
@@ -1835,6 +1883,7 @@ export default function App() {
           name: 'ABA1234',
           username: 'SK SERI PERMAI (DEMO)',
           role: '1234',
+          lastLogin: new Date().toISOString().slice(0, 64),
         };
 
         const cleanOld = allData.filter(
@@ -3333,6 +3382,12 @@ export default function App() {
                         </p>
                         <p className="text-xs font-semibold text-[#007AFF] mt-1 uppercase truncate">
                           {item.username}
+                        </p>
+                        <p className="text-[11px] font-medium text-slate-500 mt-1.5 leading-snug">
+                          Last Login:{' '}
+                          <span className="font-mono-num tabular-nums text-slate-700 font-semibold">
+                            {formatLastLogin(item.lastLogin)}
+                          </span>
                         </p>
                       </div>
                       <div
